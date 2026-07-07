@@ -2,9 +2,10 @@
   "name": "agent-desktop",
   "version": "0.1.0",
   "private": true,
-  "description": "Agent 桌面版（Electron，复用 CLI 的 Agent 核心）",
+  "description": "Mofan 桌面版（Electron，复用 CLI 的 Agent 核心）",
   "main": "main.js",
-  "author": "Agent",
+  "author": "Mofan",
+  "repository": "https://github.com/moonkbom/Mofan-Agent",
   "scripts": {
     "start": "electron .",
     "sync-hud": "npm --prefix ../ui run build && rm -rf hud && cp -R ../ui/dist hud",

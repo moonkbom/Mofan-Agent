@@ -39,17 +39,14 @@ jobs:
       - name: 构建 macOS 安装包（dmg + zip）
         if: matrix.platform == 'mac'
         working-directory: desktop
-        run: npx electron-builder --mac
+        run: npx electron-builder --mac --publish never
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
 
       - name: 构建 Windows 安装包（exe 安装版 + 便携版）
         if: matrix.platform == 'win'
         working-directory: desktop
-        run: npx electron-builder --win
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx electron-builder --win --publish never
 
       # 每次构建都留存工件，方便手动触发时下载
       - name: 上传构建工件
