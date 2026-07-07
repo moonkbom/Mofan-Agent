@@ -1,0 +1,328 @@
+#!/usr/bin/env node
+// CLI 入口：使用 commander 解析命令行参数，分发到单次问答或交互式 REPL。
+
+import * as readline from "node:readline";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Command } from "commander";
+import { loadConfig } from "./config.js";
+import { LLM } from "./llm.js";
+import { RoutedLLM } from "./models/router.js";
+import { createAutoMemory } from "./autoMemory.js";
+import { Agent } from "./agent.js";
+import { ToolRegistry } from "./tools/registry.js";
+import type { ToolContext } from "./tools/types.js";
+import { startRepl } from "./repl.js";
+import { renderEvent } from "./render.js";
+import { promptApproval } from "./approval.js";
+import { loadSkillsFrom, findSkill, buildSkillInput } from "./skills.js";
+import { loadMemory } from "./memory.js";
+import { ChangeTracker } from "./changes.js";
+import { PlanStore } from "./plan.js";
+import { loadProjectConfig } from "./project-config.js";
+import { expandMentions } from "./mentions.js";
+import { buildToolContext, makePlanner, makeDelegate } from "./runtime.js";
+import { loadAgentDefsFrom } from "./agents.js";
+import { startServer } from "./server.js";
+import { connectMcp } from "./mcp.js";
+import { ShellSession } from "./shell.js";
+import { BackgroundManager } from "./background.js";
+import { loadPermissions } from "./permissions.js";
+import { loadHooks } from "./hooks.js";
+import { isSandboxAvailable, buildWorkspaceProfile } from "./sandbox.js";
+import { createWorktree } from "./worktree.js";
+import { color, logger } from "./logger.js";
+
+const program = new Command();
+
+program
+  .name("agent")
+  .description("一个类似 Claude Code 的微型命令行 AI Agent（带工具调用）")
+  .version("0.1.0")
+  .argument("[prompt]", "可选的提示词：提供则单次问答，省略则进入交互式会话")
+  .option("-m, --model <model>", "覆盖 .env 中的 LLM_MODEL")
+  .option("--max-loops <n>", "单次任务最大思考循环数", (v) => Number.parseInt(v, 10))
+  .option("--auto", "跳过所有执行前确认，自动放行工具调用")
+  .option("--accept-edits", "自动放行改文件类工具，命令类仍需确认")
+  .option("--optimize", "先把口语需求优化成清晰提示词再执行")
+  .option("--skill <name>", "使用指定技能（见 skills/ 目录，或用交互模式的 /skills 查看）")
+  .option("--sandbox", "在沙箱中执行命令（仅 macOS；写入限制在项目目录与临时目录）")
+  .option("--plan", "计划模式：只调研并给出方案，不执行任何改动")
+  .option("--json", "单次任务以 JSON 输出结果（headless，自动放行工具）")
+  .option("--worktree", "在独立的 git 工作树（新分支）里运行，不碰当前分支")
+  .action(
+    async (
+      prompt: string | undefined,
+      opts: {
+        model?: string;
+        maxLoops?: number;
+        auto?: boolean;
+        acceptEdits?: boolean;
+        optimize?: boolean;
+        skill?: string;
+        sandbox?: boolean;
+        plan?: boolean;
+        json?: boolean;
+        worktree?: boolean;
+      },
+    ) => {
+      const config = loadConfig();
+      if (opts.model) {
+        config.model = opts.model;
+      }
+
+      // --worktree：在独立 git 工作树里运行，改动不碰当前分支/工作区。
+      let worktree: { path: string; branch: string } | undefined;
+      if (opts.worktree) {
+        try {
+          worktree = await createWorktree(process.cwd());
+          process.chdir(worktree.path); // 后续一切以工作树为工作目录
+          logger.info(`已创建隔离工作树：${color.gray(worktree.path)}（分支 ${worktree.branch}）`);
+          logger.info(
+            `改动都在这里，不影响你当前分支。完成后：合并 → 在原仓库 ${color.cyan(`git merge ${worktree.branch}`)}；丢弃 → ${color.cyan(`git worktree remove ${worktree.path} && git branch -D ${worktree.branch}`)}`,
+          );
+        } catch {
+          logger.error("创建 git 工作树失败：当前目录需是一个 git 仓库。");
+          process.exit(1);
+        }
+      }
+
+      const cwd = process.cwd();
+      logger.info(
+        `模型：${color.cyan(config.model)} · 接口：${color.gray(config.baseUrl)} · 工作目录：${color.gray(cwd)}`,
+      );
+
+      const llm = createLLM(config);
+      const tracker = new ChangeTracker();
+      const plan = new PlanStore();
+      // 沙箱：--sandbox 且系统支持时，用 workspace-write 档限制写入范围。
+      let sandboxProfile: string | undefined;
+      if (opts.sandbox) {
+        if (isSandboxAvailable()) {
+          sandboxProfile = buildWorkspaceProfile(cwd);
+          logger.info("已启用沙箱：命令写入仅限项目目录与临时目录。");
+        } else {
+          logger.warn("当前系统不支持沙箱（仅 macOS），已忽略 --sandbox。");
+        }
+      }
+
+      // 持久化 shell（cd/env 跨命令保留）与后台进程管理器，随进程退出清理。
+      const shell = new ShellSession(cwd, sandboxProfile);
+      const background = new BackgroundManager(sandboxProfile);
+      process.on("exit", () => {
+        shell.kill();
+        background.stopAll();
+      });
+
+      const ctx: ToolContext = {
+        cwd,
+        tracker,
+        plan,
+        shell,
+        background,
+        confineWrites: sandboxProfile !== undefined,
+      };
+      const registry = new ToolRegistry(ctx);
+      const memory = await loadMemory();
+      const project = await loadProjectConfig(cwd);
+      if (project) {
+        logger.info(`已加载项目配置：${color.gray(project.path)}`);
+      }
+      const permissions = await loadPermissions(cwd);
+      const hooks = await loadHooks(cwd);
+      if (!hooks.isEmpty) {
+        logger.info("已加载钩子配置（.agent/hooks.json）。");
+      }
+
+      // 加载子 Agent 定义：内置 agents/ + 当前目录 agents/（项目级可覆盖）。
+      const builtinAgentsDir = fileURLToPath(new URL("../agents", import.meta.url));
+      const agentDirs = process.env.AGENT_AGENTS_DIR
+        ? [process.env.AGENT_AGENTS_DIR]
+        : [...new Set([builtinAgentsDir, path.join(cwd, "agents")])];
+      const agentDefs = await loadAgentDefsFrom(agentDirs);
+
+      // 接入 MCP 外部工具（可选，读 .agent/mcp.json；无配置则零开销）。
+      const mcpClients = await connectMcp(cwd, registry);
+      if (mcpClients.length > 0) {
+        process.on("exit", () => mcpClients.forEach((c) => c.stop()));
+      }
+
+      // 子 Agent 调度器：按名字选类型（无名字则只读调研子 Agent），deny 规则仍生效。
+      ctx.delegate = makeDelegate(
+        llm,
+        cwd,
+        agentDefs,
+        project?.content,
+        memory,
+        (tool, args) => permissions.check(tool, args),
+      );
+      const agent = new Agent(llm, registry, {
+        cwd,
+        userSystemPrompt: config.systemPrompt,
+        subAgents: agentDefs.map((d) => ({ name: d.name, description: d.description })),
+        maxLoops: opts.maxLoops,
+        autoApprove: opts.auto,
+        acceptEdits: opts.acceptEdits,
+        memory,
+        projectConfig: project?.content,
+        checkPermission: (tool, args) => permissions.check(tool, args),
+        hooks,
+        autoMemory: createAutoMemory(llm),
+      });
+
+      // 加载技能：内置 skills/（随程序发布）+ 当前目录 skills/（项目级，可覆盖内置）。
+      const builtinSkillsDir = fileURLToPath(new URL("../skills", import.meta.url));
+      const skillDirs = process.env.AGENT_SKILLS_DIR
+        ? [process.env.AGENT_SKILLS_DIR]
+        : [...new Set([builtinSkillsDir, path.join(cwd, "skills")])];
+      const skills = await loadSkillsFrom(skillDirs);
+
+      // 单次问答模式：消费事件流后退出。
+      if (typeof prompt === "string" && prompt.length > 0) {
+        // 先展开 @文件 提及，把引用的文件内容带进任务。
+        const expanded = await expandMentions(cwd, prompt);
+        if (expanded.notes.length > 0) {
+          logger.info(expanded.notes.join("；"));
+        }
+        let task = expanded.text;
+
+        // 计划模式：只调研给方案，不执行任何改动。
+        if (opts.plan) {
+          logger.info("计划模式：只调研并给出方案，不会改动任何东西。");
+          const planner = makePlanner(llm, cwd, project?.content, memory);
+          for await (const event of planner.run(task)) {
+            renderEvent(event);
+          }
+          process.exit(0);
+        }
+
+        if (opts.optimize) {
+          logger.info("正在优化提示词…");
+          task = await agent.optimize(task);
+          logger.info(`✨ 优化后的提示词：\n${task}`);
+        }
+        if (opts.skill) {
+          const skill = findSkill(skills, opts.skill);
+          if (!skill) {
+            logger.error(
+              `未找到技能：${opts.skill}。可用：${skills.map((s) => s.name).join(", ") || "（无）"}`,
+            );
+            process.exit(1);
+          }
+          logger.info(`使用技能：${skill.name}`);
+          task = buildSkillInput(skill, task);
+        }
+
+        // JSON 输出模式：headless（不设确认回调=默认放行），收集事件后打印结构化结果。
+        if (opts.json) {
+          const steps: Array<Record<string, unknown>> = [];
+          let text = "";
+          let failedJson = false;
+          for await (const event of agent.run(task)) {
+            if (event.type === "tool_call") steps.push({ type: "tool_call", name: event.name, args: event.args });
+            else if (event.type === "tool_result") steps.push({ type: "tool_result", name: event.name, ok: event.ok });
+            else if (event.type === "text") text = event.text;
+            else if (event.type === "notice" && text.length === 0) text = event.text;
+            else if (event.type === "finish" && event.reason === "error") {
+              failedJson = true;
+              text = event.error ?? "运行出错";
+            }
+          }
+          process.stdout.write(
+            `${JSON.stringify({ ok: !failedJson, text, steps, ...(worktree ? { worktree } : {}) }, null, 2)}\n`,
+          );
+          process.exit(failedJson ? 1 : 0);
+        }
+
+        // 交互式终端且未 --auto 时提供执行前确认；管道/非 TTY 场景默认放行以免卡住。
+        let rl: readline.Interface | undefined;
+        if (!opts.auto && process.stdin.isTTY) {
+          rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+          agent.setConfirm((req) => promptApproval(rl!, req));
+        }
+
+        let failed = false;
+        try {
+          for await (const event of agent.run(task)) {
+            if (event.type === "finish" && event.reason === "error") {
+              failed = true;
+            }
+            renderEvent(event);
+          }
+        } finally {
+          rl?.close();
+        }
+        if (worktree) {
+          logger.info(
+            `改动在隔离工作树完成：${worktree.path}（分支 ${worktree.branch}）。合并或丢弃见上方提示。`,
+          );
+        }
+        process.exit(failed ? 1 : 0);
+      }
+
+      // 无提示词则进入交互式 REPL。
+      await startRepl(agent, skills, tracker, plan, permissions, () =>
+        makePlanner(llm, cwd, project?.content, memory),
+      );
+    },
+  );
+
+// serve 子命令：以 HTTP 服务运行，供远程/程序化调用。
+program
+  .command("serve")
+  .description("以 HTTP 服务运行，供远程/程序化调用（POST /run）")
+  .option("--host <host>", "监听地址，默认仅本地", "127.0.0.1")
+  .option("--port <port>", "监听端口，默认 8787", (v) => Number.parseInt(v, 10), 8787)
+  .option("--token <token>", "访问令牌（也可用环境变量 AGENT_SERVE_TOKEN）")
+  .option("-m, --model <model>", "覆盖 .env 中的 LLM_MODEL")
+  .action(async (opts: { host: string; port: number; token?: string; model?: string }) => {
+    const config = loadConfig();
+    if (opts.model) config.model = opts.model;
+
+    const cwd = process.cwd();
+    const llm = createLLM(config);
+    const memory = await loadMemory();
+    const project = await loadProjectConfig(cwd);
+    const token = opts.token || process.env.AGENT_SERVE_TOKEN || undefined;
+
+    logger.info(
+      `模型：${color.cyan(config.model)} · 接口：${color.gray(config.baseUrl)} · 工作目录：${color.gray(cwd)}`,
+    );
+
+    // 服务模式无法交互确认，故自动放行（危险命令黑名单仍生效）。
+    startServer({
+      host: opts.host,
+      port: opts.port,
+      token,
+      makeAgent: () =>
+        new Agent(llm, new ToolRegistry(buildToolContext(llm, cwd, project?.content)), {
+          cwd,
+          autoApprove: true,
+          memory,
+          projectConfig: project?.content,
+          maxLoops: 30,
+          autoMemory: createAutoMemory(llm),
+        }),
+    });
+  });
+
+/** 创建 LLM 实例：有多模型配置时启用智能路由，否则保持单模型行为。 */
+function createLLM(config: ReturnType<typeof loadConfig>): LLM {
+  if (config.modelsConfig) {
+    const routed = new RoutedLLM(config.modelsConfig);
+    const enabled = routed.enabledModels;
+    logger.info(`多模型路由已启用：${enabled.length} 个模型可用（${enabled.join(", ")}）`);
+    return new LLM(config, routed);
+  }
+  return new LLM(config);
+}
+
+program.parseAsync(process.argv).catch((err: unknown) => {
+  logger.error(
+    `发生未捕获的错误：${err instanceof Error ? err.message : String(err)}`,
+  );
+  if (process.env.AGENT_DEBUG === "1" && err instanceof Error && err.stack) {
+    logger.debug(err.stack);
+  }
+  process.exit(1);
+});

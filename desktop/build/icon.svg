@@ -1,0 +1,23 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bgg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1a2130" />
+      <stop offset="1" stop-color="#0b0e17" />
+    </linearGradient>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6d8bff" />
+      <stop offset="1" stop-color="#22d3ee" />
+    </linearGradient>
+    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="26" result="b" />
+      <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+    </filter>
+  </defs>
+  <rect x="0" y="0" width="1024" height="1024" rx="228" fill="url(#bgg)" />
+  <rect x="4" y="4" width="1016" height="1016" rx="226" fill="none" stroke="rgba(255,255,255,0.06)" stroke-width="8" />
+  <g filter="url(#glow)" fill="none" stroke="url(#mark)" stroke-width="58" stroke-linecap="round" stroke-linejoin="round">
+    <polyline points="360,352 232,512 360,672" />
+    <polyline points="664,352 792,512 664,672" />
+    <line x1="576" y1="316" x2="448" y2="708" />
+  </g>
+</svg>

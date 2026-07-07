@@ -1,0 +1,45 @@
+{
+  "name": "agent-vscode",
+  "displayName": "Agent — 本地 AI 编程助手",
+  "description": "把你的 Agent（本地/远程 OpenAI 兼容模型）嵌进 VS Code 侧边栏：对话、改文件、跑命令、审批确认。",
+  "version": "0.1.0",
+  "publisher": "moon",
+  "private": true,
+  "license": "MIT",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["AI", "Chat"],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [{ "id": "agent", "title": "Agent", "icon": "media/icon.svg" }]
+    },
+    "views": {
+      "agent": [{ "type": "webview", "id": "agentChat", "name": "对话" }]
+    },
+    "commands": [
+      { "command": "agent.open", "title": "Agent：打开对话面板" },
+      { "command": "agent.askSelection", "title": "Agent：处理选中代码" }
+    ],
+    "menus": {
+      "editor/context": [
+        { "command": "agent.askSelection", "when": "editorHasSelection", "group": "1_agent" }
+      ]
+    },
+    "configuration": {
+      "title": "Agent",
+      "properties": {
+        "agent.baseUrl": { "type": "string", "default": "", "description": "推理服务地址（OpenAI 兼容，如 http://127.0.0.1:8888/v1）。留空则用 ~/.agent 配置或环境变量。" },
+        "agent.model": { "type": "string", "default": "", "description": "模型名。留空用默认配置。" },
+        "agent.apiKey": { "type": "string", "default": "", "description": "API Key（本地服务通常留空）。" },
+        "agent.permissionMode": {
+          "type": "string",
+          "enum": ["default", "autoedit", "full"],
+          "enumDescriptions": ["改动前都询问", "自动放行文件编辑，命令仍确认", "全部自动放行（谨慎）"],
+          "default": "default",
+          "description": "权限档位。"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,74 @@
+name: 构建 Mofan 双平台安装包
+
+# 打 tag（如 v0.1.0）时触发：分别在 macOS 与 Windows 原生机器上构建，产物上传到 Release。
+# 手动触发（workflow_dispatch）时只产出构建工件，不发 Release。
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: mac
+          - os: windows-latest
+            platform: win
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      # 根依赖 + 编译核心（tsc → dist/），桌面端会把 dist/ 打进安装包
+      - name: 安装根依赖并编译核心
+        run: |
+          npm ci
+          npm run build
+
+      - name: 安装桌面端依赖
+        working-directory: desktop
+        run: npm ci
+
+      - name: 构建 macOS 安装包（dmg + zip）
+        if: matrix.platform == 'mac'
+        working-directory: desktop
+        run: npx electron-builder --mac
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 构建 Windows 安装包（exe 安装版 + 便携版）
+        if: matrix.platform == 'win'
+        working-directory: desktop
+        run: npx electron-builder --win
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # 每次构建都留存工件，方便手动触发时下载
+      - name: 上传构建工件
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mofan-${{ matrix.platform }}
+          path: |
+            desktop/release/*.dmg
+            desktop/release/*.zip
+            desktop/release/*.exe
+          if-no-files-found: ignore
+
+      # 打了 tag 时，把安装包附到 Release
+      - name: 发布到 Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            desktop/release/*.dmg
+            desktop/release/*.zip
+            desktop/release/*.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

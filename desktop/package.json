@@ -1,0 +1,86 @@
+{
+  "name": "agent-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Agent 桌面版（Electron，复用 CLI 的 Agent 核心）",
+  "main": "main.js",
+  "author": "Agent",
+  "scripts": {
+    "start": "electron .",
+    "sync-hud": "npm --prefix ../ui run build && rm -rf hud && cp -R ../ui/dist hud",
+    "pack": "npm --prefix .. run build && (npm run sync-hud || echo '⚠️  HUD 构建失败：保留上一版 hud 继续打包（修复后重跑 npm run sync-hud）') && electron-builder --dir",
+    "dist": "npm --prefix .. run build && npm run sync-hud && electron-builder",
+    "dist:mac": "npm --prefix .. run build && electron-builder --mac",
+    "dist:win": "npm --prefix .. run build && electron-builder --win",
+    "pack:classic": "npm --prefix .. run build && rm -rf hud && electron-builder --dir"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "dompurify": "^3.4.11",
+    "highlight.js": "^11.11.1",
+    "marked": "^18.0.5"
+  },
+  "build": {
+    "appId": "com.mofan.ai",
+    "productName": "Mofan",
+    "directories": {
+      "buildResources": "build",
+      "output": "release"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "index.html",
+      "app.js",
+      "autodev.js",
+      "vendor.js",
+      "logo.png",
+      "hud/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "../dist",
+        "to": "dist"
+      },
+      {
+        "from": "build/dist-package.json",
+        "to": "dist/package.json"
+      },
+      {
+        "from": "../skills",
+        "to": "skills"
+      },
+      {
+        "from": "../agents",
+        "to": "agents"
+      },
+      {
+        "from": "../node_modules/dotenv",
+        "to": "node_modules/dotenv"
+      }
+    ],
+    "mac": {
+      "icon": "build/icon.icns",
+      "category": "public.app-category.developer-tools",
+      "target": [
+        { "target": "dmg", "arch": ["arm64", "x64"] },
+        { "target": "zip", "arch": ["arm64", "x64"] }
+      ]
+    },
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        { "target": "nsis", "arch": ["x64"] },
+        { "target": "portable", "arch": ["x64"] }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "shortcutName": "Mofan"
+    }
+  }
+}

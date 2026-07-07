@@ -1,0 +1,36 @@
+// 长期记忆：把用户的偏好/习惯/约定持久化到全局文件，跨会话生效。
+// 启动时读入并注入系统提示词；用户 /remember 或模型 remember 工具可追加。
+// 路径可用 AGENT_MEMORY_FILE 覆盖（便于测试与自定义）。
+
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+
+/** 记忆文件路径（惰性读取环境变量，默认 ~/.agent/memory.md）。 */
+function memoryFile(): string {
+  return process.env.AGENT_MEMORY_FILE || path.join(os.homedir(), ".agent", "memory.md");
+}
+
+/** 记忆文件的绝对路径（供展示）。可传入自定义路径（如项目独立记忆）。 */
+export function memoryPath(file?: string): string {
+  return file || memoryFile();
+}
+
+/** 读取全部记忆内容；不存在则返回空串。可传入自定义文件路径（如项目独立记忆）。 */
+export async function loadMemory(file?: string): Promise<string> {
+  try {
+    return (await fs.readFile(file || memoryFile(), "utf-8")).trim();
+  } catch {
+    return "";
+  }
+}
+
+/** 追加一条记忆（带日期），自动创建目录。空内容忽略。可传入自定义文件路径。 */
+export async function appendMemory(note: string, file?: string): Promise<void> {
+  const line = note.trim();
+  if (line.length === 0) return;
+  const target = file || memoryFile();
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  const date = new Date().toISOString().slice(0, 10);
+  await fs.appendFile(target, `- (${date}) ${line}\n`, "utf-8");
+}
