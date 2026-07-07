@@ -1772,11 +1772,17 @@ ipcMain.on("run", async (e, payload) => {
     if (autoOn && localFailed && store.settings.autoEscalate !== false) {
       const reviewer = await buildProfileLLM(store.settings.reviewerProfile);
       const who = (reviewer && reviewer.name) || "API 模型";
-      const why = finishEv.reason === "stuck" ? "陷入循环（反复执行相同操作）" : "达到步数上限仍未完成";
+      const sr = finishEv.stuckReason;
+      const why = finishEv.reason === "max_loops" ? "达到步数上限仍未完成"
+        : sr === "no_progress" ? "只查看不产出、原地空转"
+        : sr === "thrash" ? "在同一处反复微调却始终修不对（方向可能错了）"
+        : "陷入循环（反复执行相同操作）";
       emit({ type: "notice", text: "⚡ 本地模型" + why + "，" + who + " 接手完成任务…" });
       try {
         const diff = await workingDiff(currentCwd);
-        const task = "本地模型处理下面的任务时" + why + "，没能完成。请你接手，独立完成这个任务并实际验证。\n\n【原始需求】\n" + prompt + (diff ? "\n\n【本地模型已做的部分改动 diff（可能有错，请甄别，必要时推翻重来）】\n" + diff : "");
+        // 打转往往是根本方向错了（如文件类型/配置/依赖问题），提示 API 换思路、别沿用本地的微调路线。
+        const hint = sr === "thrash" ? "\n\n注意：本地模型一直在同一处反复小改却修不对，很可能根本方向就错了（例如文件类型/扩展名、配置、依赖或整体思路问题）。请先判断真正的根因，别沿着它的微调路线继续，必要时推翻重来。" : "";
+        const task = "本地模型处理下面的任务时" + why + "，没能完成。请你接手，独立完成这个任务并实际验证。" + hint + "\n\n【原始需求】\n" + prompt + (diff ? "\n\n【本地模型已做的部分改动 diff（可能有错，请甄别，必要时推翻重来）】\n" + diff : "");
         engineEv("api", who, "接手");
         const r = await apiTakeover(store.settings.reviewerProfile, currentCwd, task, abort.signal, emit);
         engineEv("local", localLabel, "工作");

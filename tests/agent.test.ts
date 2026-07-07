@@ -766,3 +766,48 @@ test("no-progress guard does NOT fire when the agent edits files along the way",
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+// ── 「打转」探测（thrash）：反复改同一文件 / 反复跑同一失败命令 ──────────
+test("thrash guard: editing the same file too many times → stuck", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agent-thrash-"));
+  try {
+    await fs.writeFile(path.join(dir, "a.ts"), "x");
+    // 每轮都改同一个文件（内容各不同，绕过“重复签名”），穿插一次构建——应被“打转”抓到（同文件改 8 次）。
+    const script = [];
+    for (let i = 0; i < 10; i++) {
+      script.push([callChunk("editFile", { path: "a.ts", oldString: "v" + i, newString: "w" + i })]);
+      script.push([callChunk("executeCommand", { command: "build" + i })]);
+    }
+    script.push([textChunk("done")]);
+    const { llm } = mockLLM(script);
+    const agent = new Agent(llm, new ToolRegistry({ cwd: dir }), { cwd: dir, maxLoops: 100 });
+    agent.setConfirm(async () => true);
+    let finish = null;
+    for await (const ev of agent.run("反复改同一文件")) { if (ev.type === "finish") finish = { reason: ev.reason, sr: ev.stuckReason }; }
+    assert.equal(finish.reason, "stuck");
+    assert.equal(finish.sr, "thrash");
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("thrash guard: running the same failing command too many times → stuck", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agent-thrash2-"));
+  try {
+    // 反复跑同一条命令（同参）5 次 → 应被抓到。中间穿插不同读取避免命中回合窗口检测。
+    const script = [];
+    for (let i = 0; i < 6; i++) {
+      script.push([callChunk("executeCommand", { command: "npm run build" })]);
+      script.push([callChunk("readFile", { path: "f" + i })]);
+    }
+    script.push([textChunk("done")]);
+    const { llm } = mockLLM(script);
+    const agent = new Agent(llm, new ToolRegistry({ cwd: dir }), { cwd: dir, maxLoops: 100 });
+    let finish = null;
+    for await (const ev of agent.run("反复跑构建")) { if (ev.type === "finish") finish = { reason: ev.reason, sr: ev.stuckReason }; }
+    assert.equal(finish.reason, "stuck");
+    assert.equal(finish.sr, "thrash");
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

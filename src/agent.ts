@@ -101,6 +101,10 @@ const LOOP_REPEAT = 3;
 const POLLING_TOOLS = new Set(["bgOutput", "bgList"]);
 /** 「只逛不干」探测：连续这么多回合只跑命令/读文件、一个文件都不写，判定原地空转（区别于重复循环）。 */
 const NO_PROGRESS_LIMIT = 22;
+/** 「打转」探测：同一条命令/工具调用（同参）在整轮任务里累计出现这么多次，判定反复跑同一操作（如反复跑同一条失败构建）。 */
+const SAME_CALL_LIMIT = 5;
+/** 「打转」探测：同一个文件在整轮任务里被反复改动这么多次，判定在一个文件上打转改不对（改完编辑内容各不同、绕不过重复签名检测）。 */
+const FILE_THRASH_LIMIT = 8;
 
 /** 执行前向用户展示的确认请求。 */
 export interface ApprovalRequest {
@@ -373,6 +377,9 @@ export class Agent {
     // 只读子 Agent / 计划模式没有改文件工具，天生豁免（它们本就不该写文件）。
     const canEdit = this.registry.names.some((n) => EDIT_TOOLS.has(n));
     let roundsSinceEdit = 0;
+    // 「打转」探测：整轮累计——同一条调用出现几次、同一个文件被改几次；抓「反复跑同一失败命令 / 在一个文件上改不对」。
+    const callCounts = new Map<string, number>();
+    const fileEditCounts = new Map<string, number>();
 
     while (true) {
       if (signal?.aborted) {
@@ -505,6 +512,30 @@ export class Agent {
           yield { type: "notice", text: finalText };
           currentChars = this.appendNoticeAndCommit(contents, currentChars, finalText);
           yield { type: "finish", reason: "stuck", loops: loop, stuckReason: "no_progress" };
+          this.triggerAutoMemory(contents, loop);
+          break;
+        }
+        // 「打转」探测（整轮累计）：同一条命令/调用反复跑，或在同一个文件上反复改都改不对。
+        let thrash: string | null = null;
+        for (const c of calls) {
+          const name = c.name ?? "";
+          if (POLLING_TOOLS.has(name)) continue; // 轮询类豁免
+          const csig = `${name}|${Agent.stableStringify(c.args)}`;
+          const cn = (callCounts.get(csig) ?? 0) + 1;
+          callCounts.set(csig, cn);
+          if (cn >= SAME_CALL_LIMIT) { thrash = `同一操作已重复执行 ${cn} 次（如反复跑同一条失败的命令），却始终没解决`; break; }
+          const p = c.args && typeof (c.args as Record<string, unknown>).path === "string" ? String((c.args as Record<string, unknown>).path) : "";
+          if (EDIT_TOOLS.has(name) && p) {
+            const fn = (fileEditCounts.get(p) ?? 0) + 1;
+            fileEditCounts.set(p, fn);
+            if (fn >= FILE_THRASH_LIMIT) { thrash = `同一个文件（${p}）已被反复改动 ${fn} 次仍未通过，疑似在一个文件上打转、方向不对`; break; }
+          }
+        }
+        if (thrash) {
+          finalText = `（检测到${thrash}，疑似陷入僵局，已提前停止本次尝试。）`;
+          yield { type: "notice", text: finalText };
+          currentChars = this.appendNoticeAndCommit(contents, currentChars, finalText);
+          yield { type: "finish", reason: "stuck", loops: loop, stuckReason: "thrash" };
           this.triggerAutoMemory(contents, loop);
           break;
         }
