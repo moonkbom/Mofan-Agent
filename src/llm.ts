@@ -74,25 +74,34 @@ export function isTransient(err: unknown): boolean {
         : undefined;
   if (status !== undefined && RETRYABLE_STATUS.has(status)) return true;
   const msg = err instanceof Error ? err.message : String(err);
-  return /\b(429|500|502|503|504)\b|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed|network|timeout|overloaded|unavailable/i.test(
+  // DeepSeek 等的限流阀会以 401 "(governor)" / "rate" / "concurrency" 形式返回——这是瞬时限流不是密钥错误，应重试。
+  // 但真正的密钥失效是 "api key ... is invalid"，不含 governor，不会被误重试。
+  return /\b(429|500|502|503|504)\b|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed|network|timeout|overloaded|unavailable|governor|too many request|rate.?limit|concurren/i.test(
     msg,
   );
 }
 
-/** 指数退避重试（带抖动）；非瞬时错误或超次数直接抛出。 */
+/** 是否限流类错误（DeepSeek 等的限流阀/并发限制/429）——需要更多次、更长退避的重试。 */
+export function isRateLimit(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /governor|\b429\b|too many request|rate.?limit|concurren/i.test(msg);
+}
+
+/** 指数退避重试（带抖动）；非瞬时错误或超次数直接抛出。限流类给更宽的重试预算（限流阀通常几秒后放行）。 */
 export async function withRetry<T>(fn: () => Promise<T>, label: string): Promise<T> {
   let lastErr: unknown;
-  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+  for (let attempt = 1; ; attempt++) {
     try {
       return await fn();
     } catch (err) {
       lastErr = err;
-      if (attempt >= MAX_RETRIES || !isTransient(err)) break;
-      const delay = Math.round(400 * 2 ** (attempt - 1) * (1 + Math.random() * 0.3));
+      const rl = isRateLimit(err);
+      const maxA = rl ? 5 : MAX_RETRIES; // 限流：最多 5 次；其它瞬时错误：3 次
+      const base = rl ? 1200 : 400; // 限流退避从 1.2s 起，约 1.2/2.4/4.8/9.6s
+      if (attempt >= maxA || !isTransient(err)) break;
+      const delay = Math.round(base * 2 ** (attempt - 1) * (1 + Math.random() * 0.3));
       logger.debug(
-        `${label} 第 ${attempt}/${MAX_RETRIES} 次失败（${
-          err instanceof Error ? err.message : String(err)
-        }），${delay}ms 后重试`,
+        `${label} 第 ${attempt}/${maxA} 次失败（${err instanceof Error ? err.message : String(err)}）${rl ? "[限流]" : ""}，${delay}ms 后重试`,
       );
       await new Promise((r) => setTimeout(r, delay));
     }

@@ -101,3 +101,10 @@ test("窗口未设置且未超字符预算时不压缩", async () => {
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("isTransient: DeepSeek governor 限流当作可重试，真密钥失效不重试", async () => {
+  const { isTransient } = await import("../src/llm.js");
+  assert.equal(isTransient(new Error("HTTP 401 Authorization Required：Authentication Fails (governor)")), true);
+  assert.equal(isTransient(new Error("HTTP 429 rate limit")), true);
+  assert.equal(isTransient(new Error("Authentication Fails, Your api key: ****y123 is invalid")), false);
+});

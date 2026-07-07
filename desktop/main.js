@@ -51,7 +51,7 @@ function saveStore() {
 }
 const store = loadStore();
 store.recentProjects = Array.isArray(store.recentProjects) ? store.recentProjects : [];
-store.settings = Object.assign({ permMode: "default", workMode: "coding", theme: "iceblue", model: "", customInstructions: "", persona: {}, confineWrites: true, contextBudget: 300000, maxLoops: 200, baseUrl: "", apiKey: "", contextWindow: 0, verifyLoop: true, computerUse: false, computerControl: false, sandboxCmd: true, perProjectMemory: false, autoPlan: true }, store.settings);
+store.settings = Object.assign({ permMode: "default", workMode: "coding", theme: "iceblue", model: "", customInstructions: "", persona: {}, confineWrites: true, contextBudget: 300000, maxLoops: 200, baseUrl: "", apiKey: "", contextWindow: 0, verifyLoop: true, computerUse: false, computerControl: false, sandboxCmd: true, perProjectMemory: false, autoPlan: true, apiPolishUi: false }, store.settings);
 // 一次性迁移：把默认主题切到「冰蓝白」（老用户已存过 theme，故显式迁移一次；之后用户可自由改）。
 if (!store.settings.themeMigratedIceblue) { store.settings.theme = "iceblue"; store.settings.themeMigratedIceblue = true; saveStore(); }
 store.connProfiles = Array.isArray(store.connProfiles) ? store.connProfiles : []; // 保存的连接（本地/API 一键切换）
@@ -1361,6 +1361,26 @@ ipcMain.handle("review-now", async () => {
     return { ok: true, pass: rev.pass, text: rev.text, by: r.name };
   } catch (e) { logErr("review", e); return { ok: false, error: String((e && e.message) || e) }; }
 });
+// 测试审查模型连接：给审查档案发一个真实的最小请求，当场返回成功/确切错误/耗时，让用户能亲眼看到 DeepSeek 到底接没接上。
+ipcMain.handle("test-reviewer", async () => {
+  if (!store.settings.reviewerProfile) return { ok: false, error: "还没选审查模型（连接页 → 模型模式里选一个 API 连接）" };
+  let r = null;
+  try { r = await buildProfileLLM(store.settings.reviewerProfile); } catch (e) { return { ok: false, error: "构建连接失败：" + String((e && e.message) || e) }; }
+  if (!r) return { ok: false, error: "审查档案不存在或缺地址" };
+  const t0 = Date.now();
+  try {
+    const resp = await r.llm.generate([{ role: "user", parts: [{ text: "只回复两个字：在线" }] }], [], "你是连接测试。只回复：在线");
+    const reply = (resp.candidates?.[0]?.content?.parts || []).map((p) => (typeof p.text === "string" ? p.text : "")).join("").trim();
+    return { ok: true, name: r.name, model: r.model, ms: Date.now() - t0, reply: reply.slice(0, 40) };
+  } catch (e) {
+    const m = String((e && e.message) || e);
+    const kind = /governor|429|rate|concurren/i.test(m) ? "限流（并发/RPM 超了，稍等或降低频率；已自动重试仍失败说明限得较狠）"
+      : /invalid|401.*key|Authentication Fails,/i.test(m) ? "密钥无效（到连接页重新填 Key）"
+      : /model|not exist|not found|404/i.test(m) ? "模型名不对（改模型选官方支持的，如 deepseek-chat / deepseek-reasoner）"
+      : /timeout|ETIMEDOUT|ENOTFOUND|fetch failed|network/i.test(m) ? "网络不通（检查地址/代理）" : "其它错误";
+    return { ok: false, error: m, kind, ms: Date.now() - t0 };
+  }
+});
 ipcMain.handle("switch-conn-profile", async (_e, id) => {
   const p = (store.connProfiles || []).find((x) => x.id === id);
   if (!p) return { ok: false };
@@ -1454,25 +1474,31 @@ function workingDiff(cwd) {
   });
 }
 const REVIEW_SYSTEM = [
-  "你是资深代码审查员。下面给你「用户原始需求」和本次改动的 git diff。",
-  "只找真正的问题：bug、逻辑错误、遗漏的需求、明显的安全/边界隐患。不要吹毛求疵，不要纠结代码风格或个人偏好。",
-  "如果改动正确、没有实质问题，只回复一个词：PASS。",
-  "如果有问题，用简短的中文编号列表列出「必须修」的问题，每条一句话，指明位置。不要写客套话、不要给完整代码。",
+  "你是资深代码审查员 + 产品设计把关人。下面给你「用户原始需求」、可选的「项目蓝图（设计规范）」和本次改动的 git diff。",
+  "从两个维度找「必须修」的问题：",
+  "A. 正确性：bug、逻辑错误、遗漏的需求、明显的安全/边界隐患。",
+  "B. 品质（尤其是 UI/前端改动）：是否偏离项目蓝图的设计规范；是否明显粗糙、平庸、偷工减料（如无间距层次、无 hover/focus/loading/空状态、不响应式、配色随意、直接堆默认样式）。做出来要“高级、精致”，不是“能跑就行”。",
+  "拿捏分寸：只列真正影响正确性或明显拉低成品档次的问题，不要吹毛求疵、不纠结无关紧要的个人偏好。",
+  "如果改动正确、且品质达标，只回复一个词：PASS。",
+  "否则用简短中文编号列表列出「必须修」的问题，每条一句话、指明位置，标注属于 A 正确性 还是 B 品质。不要客套、不要给完整代码。",
 ].join("\n");
-// API 先定方案（思考交给强模型）：给出方向/框架/结构，本地据此写码。输出短→省 token。
-const PLAN_SYSTEM = [
-  "你是资深软件架构师。下面是用户的开发任务和当前项目现状。请给出一份【简明技术方案】，供另一个模型据此编码。",
-  "包含：1) 整体思路与实现方向；2) 技术/框架选型（若已有项目则沿用其技术栈）；3) 涉及哪些文件/模块、各自职责；4) 关键实现要点与坑；5) 完成后如何验证。",
-  "要求：只给方向与结构，**不要写完整代码**（至多点到关键函数签名/接口）；用简洁中文编号列表；控制在 400 字内，让编码模型能直接照做。",
+// API 定「项目蓝图」（架构 + 设计系统）：强模型定方向和审美标准，本地全程照做。每个项目只定一次并存盘复用（省调用、防限流、保证一致）。
+const BLUEPRINT_SYSTEM = [
+  "你是资深技术负责人 + 产品设计师。下面是这个项目的开发任务和现状。请输出一份【项目蓝图】，作为整个项目的最高准则，供另一个（能力较弱的）模型全程照着写代码。",
+  "必须包含两大块：",
+  "【一、技术架构】1) 技术/框架选型（已有项目则沿用）；2) 目录与模块划分、各自职责；3) 关键实现要点与常见坑（如 .ts 里不能写 JSX 要用 .tsx、状态管理、鉴权流程等）；4) 每步如何验证。",
+  "【二、设计系统（决定成品档次，务必具体）】5) 视觉风格定位（一句话，如“现代科技感、留白克制、参考 Linear/Vercel”）；6) 配色（主色/背景/文字的具体色值或方向）；7) 字体与字号层级；8) 间距/圆角/阴影规范；9) 组件风格（按钮/输入框/卡片的统一样式）；10) 必做的精致细节（hover/focus/loading/空状态/响应式/过渡动画）。",
+  "要求：给方向与规范，不要写完整代码（可给关键类名/结构示意）；用清晰中文编号；宁可写足也别含糊——这份蓝图直接决定成品是“能用”还是“高级”。",
 ].join("\n");
-// 让 API 定方案：返回方案文本（失败返回空串，不挡路）。
-async function runPlan(planner, task, projectCtx) {
-  const contents = [{ role: "user", parts: [{ text: "【开发任务】\n" + task + (projectCtx ? "\n\n【当前项目现状】\n" + projectCtx : "") }] }];
-  try {
-    const resp = await planner.llm.generate(contents, [], PLAN_SYSTEM);
-    return (resp.candidates?.[0]?.content?.parts || []).map((p) => (typeof p.text === "string" ? p.text : "")).join("").trim();
-  } catch (e) { logErr("plan", e); return ""; }
+// 生成项目蓝图（失败抛错，由上层决定重试/提示）。
+async function runBlueprint(planner, task, projectCtx) {
+  const contents = [{ role: "user", parts: [{ text: "【项目任务】\n" + task + (projectCtx ? "\n\n【当前项目现状】\n" + projectCtx : "") }] }];
+  const resp = await planner.llm.generate(contents, [], BLUEPRINT_SYSTEM);
+  return (resp.candidates?.[0]?.content?.parts || []).map((p) => (typeof p.text === "string" ? p.text : "")).join("").trim();
 }
+function blueprintPath(cwd) { return path.join(cwd, "docs", ".mofan-blueprint.md"); }
+function readBlueprint(cwd) { try { return fs.readFileSync(blueprintPath(cwd), "utf8"); } catch { return ""; } }
+function saveBlueprint(cwd, text) { try { fs.mkdirSync(path.dirname(blueprintPath(cwd)), { recursive: true }); fs.writeFileSync(blueprintPath(cwd), text, "utf8"); } catch (e) { logErr("plan", e); } }
 // 取项目现状摘要（目录树前若干行 + 有无 package.json 等），给定方案当上下文。
 function projectSnapshot(cwd) {
   const { execFileSync } = require("child_process");
@@ -1485,10 +1511,11 @@ function projectSnapshot(cwd) {
     return ls.length ? "目录内容：\n" + ls.slice(0, 40).join("\n") : "空项目（全新目录）";
   } catch { return ""; }
 }
-// 跑一轮审查：返回 { pass, text }
-async function runReview(reviewer, userReq, diff) {
+// 跑一轮审查：返回 { pass, text }。带上项目蓝图，让审查也按设计规范把关品质。
+async function runReview(reviewer, userReq, diff, blueprint) {
   if (!diff || !diff.trim()) return { pass: true, text: "（无代码改动，跳过审查）" };
-  const contents = [{ role: "user", parts: [{ text: "【用户原始需求】\n" + userReq + "\n\n【本次改动 diff】\n" + diff }] }];
+  const bp = blueprint && blueprint.trim() ? "【项目蓝图（设计规范，按此把关品质）】\n" + blueprint.slice(0, 4000) + "\n\n" : "";
+  const contents = [{ role: "user", parts: [{ text: "【用户原始需求】\n" + userReq + "\n\n" + bp + "【本次改动 diff】\n" + diff }] }];
   try {
     const resp = await reviewer.llm.generate(contents, [], REVIEW_SYSTEM);
     const text = (resp.candidates?.[0]?.content?.parts || []).map((p) => (typeof p.text === "string" ? p.text : "")).join("").trim();
@@ -1502,6 +1529,7 @@ ipcMain.handle("get-model-mode", () => ({
   reviewCycles: store.settings.reviewCycles || 2,
   autoEscalate: store.settings.autoEscalate !== false,
   autoPlan: store.settings.autoPlan !== false,
+  apiPolishUi: !!store.settings.apiPolishUi,
   profiles: profilesForUi(),
 }));
 ipcMain.handle("set-model-mode", (_e, patch) => {
@@ -1510,6 +1538,7 @@ ipcMain.handle("set-model-mode", (_e, patch) => {
   if (patch && "reviewCycles" in patch) { const n = parseInt(patch.reviewCycles, 10); store.settings.reviewCycles = Number.isFinite(n) && n > 0 ? Math.min(5, n) : 2; }
   if (patch && "autoEscalate" in patch) store.settings.autoEscalate = !!patch.autoEscalate;
   if (patch && "autoPlan" in patch) store.settings.autoPlan = !!patch.autoPlan;
+  if (patch && "apiPolishUi" in patch) store.settings.apiPolishUi = !!patch.apiPolishUi;
   saveStore();
   return { ok: true, mode: store.settings.modelMode };
 });
@@ -1696,6 +1725,13 @@ ipcMain.on("run", async (e, payload) => {
   const abort = new AbortController();
   try {
     const c = await loadCore();
+    // 本次运行明确指定了项目目录（每个运行带自己的项目）→ 后端切到它再跑，
+    // 这样用户切去看别的项目、或后台自动开发跑别的项目时，各跑各的、互不串（不靠全局 currentCwd 猜）。
+    const wantDir = payload && payload.projectDir ? String(payload.projectDir) : currentCwd;
+    if (wantDir && wantDir !== currentCwd && fs.existsSync(wantDir)) {
+      currentCwd = wantDir; store.settings.lastCwd = wantDir; saveStore();
+      sess = await buildSession(wantDir);
+    }
     let s = await ensureSession();
     // 界面指定了对话 ID 且与后端当前不一致（切换竞态等）→ 以界面为准，重新对位再跑，
     // 避免消息串进错误的对话（会造成同名重复对话、停止失灵等连锁问题）。
@@ -1711,6 +1747,8 @@ ipcMain.on("run", async (e, payload) => {
       } catch (e2) { logErr("main", e2); }
     }
     runSess = s; runConvId = currentSessionId;
+    // 锁定本次运行的工作目录：全程用它，不受用户切别的项目改动全局 currentCwd 的影响（否则会污染到别的项目）。
+    const runCwd = (s.ctx && s.ctx.cwd) || currentCwd;
     runs.set(runConvId, { sess: s, abort });
     // 告诉界面这次运行属于哪个对话（切走时事件不串台、侧栏能标运行中）。
     e.sender.send("event", { type: "run_started", convId: runConvId });
@@ -1728,7 +1766,7 @@ ipcMain.on("run", async (e, payload) => {
     }
     let input = await applySkill(prompt, payload && payload.skill);
     // 展开 @文件/@目录：把 @路径 换成文件内容/目录结构带进对话（和 CLI 一致）。
-    try { const r = await c.mentions.expandMentions(currentCwd, input); if (r && typeof r.text === "string") input = r.text; } catch (e2) { logErr("main", e2); }
+    try { const r = await c.mentions.expandMentions(runCwd, input); if (r && typeof r.text === "string") input = r.text; } catch (e2) { logErr("main", e2); }
     const trackerBefore = (s.ctx && s.ctx.tracker) ? s.ctx.tracker.size : 0;
     // 图片附件（多模态）：校验 mime/体积/数量后随用户消息传给模型（需当前模型支持视觉）。
     const runImages = (Array.isArray(payload && payload.images) ? payload.images : [])
@@ -1738,21 +1776,29 @@ ipcMain.on("run", async (e, payload) => {
     const emit = (o) => e.sender.send("event", Object.assign({ convId: runConvId }, o));
     const localLabel = String((s.config && s.config.model) || "").replace(/^.*\//, "");
     const engineEv = (side, label, phase) => emit({ type: "engine", who: side, label, phase });
-    // 自动模式「API 定方案 → 本地写码」：先让强模型给出方向/框架，注入本地任务。思考交 API（输出短省 token），产出交本地。
+    // 自动模式「API 定蓝图 → 本地照做」：强模型定架构+设计系统（每项目只定一次、存盘复用，省调用防限流），本地全程遵循。
     if (mode !== "plan" && store.settings.modelMode === "auto" && store.settings.reviewerProfile && store.settings.autoPlan !== false && !abort.signal.aborted) {
-      try {
+      let blueprint = readBlueprint(runCwd); // 已有蓝图 → 直接复用，不再调 API
+      if (!blueprint) {
         const planner = await buildProfileLLM(store.settings.reviewerProfile);
         if (planner) {
-          emit({ type: "notice", text: "🧭 " + planner.name + " 正在定方案（方向/框架）…" });
-          engineEv("api", planner.name, "定方案");
-          const plan = await runPlan(planner, input, projectSnapshot(currentCwd));
-          engineEv("local", localLabel, "写码");
-          if (plan && !abort.signal.aborted) {
-            emit({ type: "text", text: "\n\n**🧭 " + planner.name + " 定的技术方案：**\n" + plan + "\n\n_本地模型开始按此方案实现…_\n" });
-            input = "以下【技术方案】是更强的模型为这个任务定好的方向，请严格遵循它来实现（按它的文件划分、技术选型、要点逐条落实）：\n\n" + plan + "\n\n【原始任务】\n" + input;
+          emit({ type: "notice", text: "🧭 " + planner.name + " 正在定项目蓝图（架构 + 设计系统，只定这一次）…" });
+          engineEv("api", planner.name, "定蓝图");
+          try {
+            // 限流会 401(governor)，withRetry 已放行重试；这里再兜一层，失败明确提示而非静默。
+            blueprint = await runBlueprint(planner, input, projectSnapshot(runCwd));
+            if (blueprint) { saveBlueprint(runCwd, blueprint); emit({ type: "text", text: "\n\n**🧭 " + planner.name + " 定的项目蓝图（架构 + 设计规范，全程遵循）：**\n" + blueprint + "\n\n_本地模型开始按蓝图实现…_\n" }); }
+          } catch (e3) {
+            logErr("plan", e3);
+            const m = String((e3 && e3.message) || e3);
+            emit({ type: "notice", text: "⚠ 定蓝图失败：" + (/governor|429|rate/i.test(m) ? "DeepSeek 被限流（稍后会自动重试）" : m) + "。本次先由本地自行实现，质量可能打折。", error: true });
           }
+          engineEv("local", localLabel, "写码");
         }
-      } catch (e3) { logErr("plan", e3); }
+      }
+      if (blueprint) {
+        input = "以下【项目蓝图】是更强的模型为本项目定好的架构与设计规范，是最高准则，请严格遵循（技术选型、文件划分、以及配色/间距/组件/精致细节等设计规范都要落实到位，做出高级、精致的成品，而不只是能跑）：\n\n" + blueprint + "\n\n【本次任务】\n" + input;
+      }
     }
     // 记录本地这轮的结束原因：stuck（卡死循环）/ max_loops（步数耗尽）说明「本地搞不定」，触发 API 接手。
     let finishEv = null;
@@ -1779,12 +1825,12 @@ ipcMain.on("run", async (e, payload) => {
         : "陷入循环（反复执行相同操作）";
       emit({ type: "notice", text: "⚡ 本地模型" + why + "，" + who + " 接手完成任务…" });
       try {
-        const diff = await workingDiff(currentCwd);
+        const diff = await workingDiff(runCwd);
         // 打转往往是根本方向错了（如文件类型/配置/依赖问题），提示 API 换思路、别沿用本地的微调路线。
         const hint = sr === "thrash" ? "\n\n注意：本地模型一直在同一处反复小改却修不对，很可能根本方向就错了（例如文件类型/扩展名、配置、依赖或整体思路问题）。请先判断真正的根因，别沿着它的微调路线继续，必要时推翻重来。" : "";
         const task = "本地模型处理下面的任务时" + why + "，没能完成。请你接手，独立完成这个任务并实际验证。" + hint + "\n\n【原始需求】\n" + prompt + (diff ? "\n\n【本地模型已做的部分改动 diff（可能有错，请甄别，必要时推翻重来）】\n" + diff : "");
         engineEv("api", who, "接手");
-        const r = await apiTakeover(store.settings.reviewerProfile, currentCwd, task, abort.signal, emit);
+        const r = await apiTakeover(store.settings.reviewerProfile, runCwd, task, abort.signal, emit);
         engineEv("local", localLabel, "工作");
         if (r.ok) {
           emit({ type: "notice", text: "⚡ " + who + " 接手完成。主力已自动回到本地模型，下条消息仍由本地处理。" });
@@ -1803,8 +1849,8 @@ ipcMain.on("run", async (e, payload) => {
         for (let cyc = 1; cyc <= maxCycles && !abort.signal.aborted; cyc++) {
           emit({ type: "notice", text: "🔍 " + reviewer.name + " 审查中…（第 " + cyc + " 轮）" });
           engineEv("api", reviewer.name, "审查");
-          const diff = await workingDiff(currentCwd);
-          const rev = await runReview(reviewer, prompt, diff);
+          const diff = await workingDiff(runCwd);
+          const rev = await runReview(reviewer, prompt, diff, readBlueprint(runCwd));
           engineEv("local", localLabel, "工作");
           lastReview = rev.text;
           if (rev.pass) { emit(rev.skipped ? { type: "notice", text: "⚠ 审查不可用（" + rev.text + "），本轮已跳过。请到 设置→连接 检查审查连接的密钥。", error: true } : { type: "notice", text: "✅ 审查通过（" + reviewer.name + "）" }); passed = true; break; }
@@ -1823,10 +1869,10 @@ ipcMain.on("run", async (e, payload) => {
         if (!passed && !abort.signal.aborted && store.settings.autoEscalate) {
           emit({ type: "notice", text: "⚡ 本地未通过审查，" + reviewer.name + " 接手修复…" });
           try {
-            const diff = await workingDiff(currentCwd);
+            const diff = await workingDiff(runCwd);
             const task = "以下是一个未通过审查的改动。请你直接修复列出的问题并确保正确。\n\n【原始需求】\n" + prompt + "\n\n【当前改动 diff】\n" + diff + "\n\n【审查发现的问题】\n" + lastReview;
             engineEv("api", reviewer.name, "接手");
-            const r2 = await apiTakeover(store.settings.reviewerProfile, currentCwd, task, abort.signal, emit);
+            const r2 = await apiTakeover(store.settings.reviewerProfile, runCwd, task, abort.signal, emit);
             engineEv("local", localLabel, "工作");
             emit(r2.ok ? { type: "notice", text: "⚡ " + reviewer.name + " 接手完成。主力已自动回到本地模型。" }
               : { type: "notice", text: "⚠ " + reviewer.name + " 接手失败（" + r2.error + "）。请到 设置→连接 检查该连接的密钥；本次改动以本地版本为准。", error: true });
@@ -1835,10 +1881,29 @@ ipcMain.on("run", async (e, payload) => {
       }
     }
 
+    // ④ 门面 UI 由 API 精修（可选、费 token）：本轮改动了 UI 文件时，让强模型按蓝图把界面提升到「高级、精致」。
+    if (autoOn && store.settings.apiPolishUi && !abort.signal.aborted) {
+      const diff = await workingDiff(runCwd);
+      const touchedUi = /\n[+-].*|\bb\/.*\.(tsx|jsx|vue|svelte|css|scss|less|html)\b/.test(diff) || /\.(tsx|jsx|vue|svelte|css|scss|less|html)\b/.test(diff);
+      if (touchedUi && diff.trim()) {
+        const reviewer2 = await buildProfileLLM(store.settings.reviewerProfile);
+        const who2 = (reviewer2 && reviewer2.name) || "API 模型";
+        emit({ type: "notice", text: "✨ " + who2 + " 正在精修界面到高级水准（按项目蓝图）…" });
+        engineEv("api", who2, "精修界面");
+        try {
+          const bp = readBlueprint(runCwd);
+          const task = "本轮改动涉及界面。请你亲自把这些 UI 文件精修到「高级、精致、现代」的水准，直接改文件并实际验证（构建通过、页面正常）。严格遵循项目蓝图的设计规范：配色、字体层级、间距、圆角阴影、组件统一样式，以及 hover/focus/loading/空状态/响应式/过渡等精致细节，不要停留在能跑的默认样式。" + (bp ? "\n\n【项目蓝图（设计规范）】\n" + bp : "") + "\n\n【原始需求】\n" + prompt;
+          await apiTakeover(store.settings.reviewerProfile, runCwd, task, abort.signal, emit);
+          engineEv("local", localLabel, "工作");
+          emit({ type: "notice", text: "✨ " + who2 + " 界面精修完成。" });
+        } catch (e5) { logErr("escalate", e5); emit({ type: "notice", text: "界面精修失败：" + String((e5 && e5.message) || e5), error: true }); engineEv("local", localLabel, "工作"); }
+      }
+    }
+
     if (mode !== "plan") {
       const c = await loadCore();
       // 存到运行时捕获的对话 ID（期间用户可能已切到别的对话）。
-      await c.session.saveSession(currentCwd, runConvId, s.agent.exportHistory());
+      await c.session.saveSession(runCwd, runConvId, s.agent.exportHistory());
     }
   } catch (err) {
     e.sender.send("event", { type: "finish", reason: "error", loops: 0, error: String((err && err.message) || err), convId: runConvId });

@@ -519,9 +519,19 @@
      阶段：0 写需求书 → 1 定方案搭骨架 → 2 拆解开发计划 → 3 逐项实现（循环）→ 4 整体验收。
      每个阶段是一次普通 run，天然享受验证闭环 / 卡死探测 / 自动模式的 API 审查与接手。 */
   const AD_STAGES = ["写需求书", "定方案搭骨架", "拆解开发计划", "逐项开发实现", "整体验收"];
+  const AD_STAGES_X = ["梳理需求", "摸清现有代码", "拆解开发计划", "逐项开发实现", "整体验收"]; // 二次开发模式
+  const adStageLabel = (ad) => (ad && ad.existing ? AD_STAGES_X : AD_STAGES)[ad.stage];
   const AD_CAP = 60; // 里程碑循环上限，防失控
   const AD_RULES = "\n\n【全自动模式规则】你在全自动开发流水线中，没有人会回答你的问题：拿不准的决定自己拿主意并在文档里记下理由；缺资料就用 webSearch / webFetch 自己上网调研；每一步都要实际运行验证；绝不以提问收尾。";
   function adPrompt(ad) {
+    if (ad.existing) {
+      // 二次开发：在【现有项目】上新增/改进功能，先摸清现状，不新建骨架、不破坏原有功能。
+      if (ad.stage === 0) return "这是在【现有项目】上做二次开发，以下是需求访谈结果：\n\n" + ad.spec + "\n\n请把要新增/改进的功能整理成一份《新增需求》写入 docs/新增需求.md，包含：要做什么、为什么、涉及现有项目的哪些部分、验收标准。本阶段只写文档，不改代码。" + AD_RULES;
+      if (ad.stage === 1) return "通读当前这个【现有项目】的代码：技术栈与依赖、目录结构与核心模块职责、命名与架构约定、代码风格。把这些梳理成《现状梳理》写入 docs/现状梳理.md，并指出新增功能应接入到哪里。本阶段只调研 + 写文档，不改代码、不搭新骨架（项目已存在）。" + AD_RULES;
+      if (ad.stage === 2) return "读 docs/新增需求.md 和 docs/现状梳理.md，把新增开发工作拆成有序里程碑清单写入 docs/开发计划.md：每行一项，格式「- [ ] 编号 标题：做什么，怎么验证」；按依赖顺序排列；每项小到一轮能完成并验证；务必复用现有模块、遵循现有约定，不重复造轮子；最后一项固定为「- [ ] 整体联调自测（含回归：不破坏原有功能）」。本阶段只写计划。" + AD_RULES;
+      if (ad.stage === 3) return "打开 docs/开发计划.md，找到最靠前的未勾选项（- [ ]），只完成这一项：严格遵循现有代码的结构、风格与约定，复用已有模块，不破坏现有功能；实际运行验证通过后把该项勾成 - [x]，再 git commit 本项改动。只做这一项，做完即收尾。" + AD_RULES;
+      return "里程碑已全部完成，做整体验收：1) 跑完整构建和全部测试（含原有测试，确认没破坏原有功能）；2) 实际启动应用，把《新增需求》逐条实测；3) 结果写入 docs/验收报告.md；4) git commit 收尾。" + AD_RULES;
+    }
     if (ad.stage === 0) return "这是一个全自动开发项目，以下是需求访谈结果：\n\n" + ad.spec + "\n\n请整理成一份完整的《需求书》写入 docs/需求书.md，包含：一句话定位、目标用户、功能清单（P0/P1/P2 分级）、页面或模块划分、数据与存储方案、验收标准。本阶段只写文档，不写代码。" + AD_RULES;
     if (ad.stage === 1) return "读 docs/需求书.md，确定技术方案并搭好可运行的项目骨架。" + (ad.hint ? "\n" + ad.hint : "") + "\n要求：git init 并完成首次提交；安装依赖；建好目录结构和最小可运行入口；把「怎么安装/运行/构建」写进 README.md；最后实际跑一次构建或启动命令，确认骨架真的能跑。" + AD_RULES;
     if (ad.stage === 2) return "读 docs/需求书.md 和当前项目结构，把剩余全部开发工作拆成有序的里程碑清单写入 docs/开发计划.md：每行一项，格式「- [ ] 编号 标题：做什么，怎么验证」；按依赖顺序排列、P0 靠前；每项要小到一轮就能完成并验证；最后一项固定为「- [ ] 整体联调自测」。本阶段只写计划，不开始实现。" + AD_RULES;
@@ -534,7 +544,7 @@
     const ad = state.autodev;
     if (!ad) { bar.className = ""; bar.innerHTML = ""; return; }
     bar.className = "show";
-    bar.innerHTML = '<div class="ad-strip' + (ad.paused ? " paused" : "") + '"><span>🤖</span><span class="ad-t">全自动开发 · ' + escapeHtml(ad.name) + '</span><span class="ad-s">阶段 ' + (ad.stage + 1) + "/5 " + AD_STAGES[ad.stage] + (ad.stage === 3 ? "（第 " + (ad.iter + 1) + " 项）" : "") + (ad.paused ? " · ⏸ 已暂停" : "") + '</span>' + (ad.paused ? '<button class="pill-mini" data-ad="go">继续</button>' : "") + '<button class="pill-mini" data-ad="stop">停止</button></div>';
+    bar.innerHTML = '<div class="ad-strip' + (ad.paused ? " paused" : "") + '"><span>🤖</span><span class="ad-t">' + (ad.existing ? "二次开发" : "全自动开发") + " · " + escapeHtml(ad.name) + '</span><span class="ad-s">阶段 ' + (ad.stage + 1) + "/5 " + adStageLabel(ad) + (ad.stage === 3 ? "（第 " + (ad.iter + 1) + " 项）" : "") + (ad.paused ? " · ⏸ 已暂停" : "") + '</span>' + (ad.paused ? '<button class="pill-mini" data-ad="go">继续</button>' : "") + '<button class="pill-mini" data-ad="stop">停止</button></div>';
     const go = bar.querySelector('[data-ad="go"]');
     if (go) go.addEventListener("click", () => { const a = state.autodev; if (!a || activeRunning()) return; a.paused = false; a.retry = 0; adSave(); adKick(); });
     bar.querySelector('[data-ad="stop"]').addEventListener("click", () => {
@@ -551,11 +561,12 @@
   function adKick() {
     const ad = state.autodev; if (!ad || ad.paused) return;
     adBar();
-    if (!ad.convId || ad.convId === state.activeConv) { doSend(adPrompt(ad)); }
+    const dir = ad.dir || state.cwd; // 全自动开发始终跑在它自己的项目，哪怕用户切去看别的项目
+    if (!ad.convId || ad.convId === state.activeConv) { doSend._dir = dir; try { doSend(adPrompt(ad)); } finally { doSend._dir = null; } }
     else {
-      // 用户切去看别的对话了：本阶段直接在后台对话里续跑，不打扰当前视图。
+      // 用户切去看别的对话/项目了：本阶段直接在后台在它自己的项目里续跑，不打扰当前视图、不串项目。
       state.runningConvs.add(ad.convId); renderConvs();
-      api.run(adPrompt(ad), "chat", "full", ad.convId);
+      api.run(adPrompt(ad), "chat", "full", ad.convId, undefined, dir);
     }
   }
   async function adAdvance(reason) {
@@ -584,27 +595,50 @@
     }
     adFinish("🎉 全自动开发完成！请做最终人工验收：docs/验收报告.md 写了做了什么、每项怎么验证；README.md 有运行步骤。打开项目试用吧。");
   }
+  // 断点续跑：真实进度写在 docs/开发计划.md 的勾选里。哪怕内存状态/横幅丢了（重启、切项目、链路中断），
+  // 只要当前项目的计划里还有未勾选项，就重建自动开发状态（阶段3）挂成「已暂停」，让用户点「继续」接着跑。
+  async function adDetectResumable() {
+    if (state.autodev) return; // 已有活动/暂停的自动开发，不重复挂
+    let plan = null;
+    try { plan = await api.readProjectFile("docs/开发计划.md"); } catch (e) { return; }
+    if (!plan || !plan.ok || !plan.content) return;
+    const left = (plan.content.match(/^\s*[-*] \[ \]/gm) || []).length;
+    const done = (plan.content.match(/^\s*[-*] \[[xX]\]/gm) || []).length;
+    if (left <= 0) return; // 全勾完了，没有可续的
+    // 判新建 / 二次开发：有《新增需求》说明是二次开发，否则按新建（有《需求书》）。
+    let existing = false;
+    try { const ex = await api.readProjectFile("docs/新增需求.md"); existing = !!(ex && ex.ok && ex.content); } catch (e) {}
+    state.autodev = { stage: 3, iter: 0, spec: "", name: state.projectName, existing, dir: state.cwd, convId: null, paused: true, retry: 0, resumed: true };
+    adSave(); adBar();
+    addNotice("检测到「" + state.projectName + "」有未完成的自动开发计划（已完成 " + done + " 项，剩 " + left + " 项）。点上方横幅的「继续」即可接着自动跑完。", true);
+  }
   async function openAutodevWizard() {
     const metas = (await api.autodevMeta()) || [];
     const ov = document.createElement("div"); ov.className = "modal-overlay";
     const modal = document.createElement("div"); modal.className = "modal ad-modal"; ov.appendChild(modal); document.body.appendChild(ov);
     const close = () => ov.remove();
     ov.addEventListener("click", (e) => { if (e.target === ov) close(); });
-    let idea = "", typeId = "auto", name = "", questions = [];
+    // 是否有一个真实项目已打开（二次开发用当前项目）；有项目名即视为已打开
+    const curProjOpen = !!(state.projectName && state.cwd);
+    let idea = "", typeId = "auto", name = "", questions = [], existing = false;
     function step1() {
       modal.innerHTML = '<div class="modal-h">🚀 全自动开发 · 第 1 步｜说想法</div><div class="modal-b">' +
-        '<p class="modal-desc">用你自己的话说想做什么，越具体越好。接下来我会问你几个关键问题，之后<b>全程自动</b>：写需求书 → 搭骨架 → 拆计划 → 逐项实现 → 整体验收，做完交给你人工验收。</p>' +
-        '<textarea class="modal-ta" id="adIdea" rows="4" placeholder="例如：我想要一个记账网站，能记每天的收支，月底看分类统计图"></textarea>' +
+        '<div class="mode-seg" id="adMode" style="margin-bottom:12px"><button data-x2="0" class="' + (!existing ? "on" : "") + '"><div class="mm-t">新建项目</div><div class="mm-d">从零建一个全新项目</div></button>' +
+        '<button data-x2="1" class="' + (existing ? "on" : "") + '"' + (curProjOpen ? "" : " disabled title=\"先在左侧打开一个项目\"") + '><div class="mm-t">二次开发</div><div class="mm-d">' + (curProjOpen ? "在当前项目「" + escapeHtml(state.projectName) + "」上加功能" : "（先打开一个项目）") + '</div></button></div>' +
+        '<p class="modal-desc">' + (existing ? "用你的话说要给<b>当前项目</b>新增/改进什么。之后<b>全程自动</b>：梳理需求 → 摸清现有代码 → 拆计划 → 逐项实现 → 验收（不破坏原有功能）。" : "用你自己的话说想做什么，越具体越好。之后<b>全程自动</b>：需求书 → 搭骨架 → 拆计划 → 逐项实现 → 验收。") + '</p>' +
+        '<textarea class="modal-ta" id="adIdea" rows="4" placeholder="' + (existing ? "例如：给这个项目加一个用户评论功能，支持点赞和回复" : "例如：我想要一个记账网站，能记每天的收支，月底看分类统计图") + '"></textarea>' +
         '<div class="ad-row"><label>项目类型</label><select class="mm-select" id="adType">' + metas.map((t) => '<option value="' + t.id + '"' + (t.id === typeId ? " selected" : "") + ">" + escapeHtml(t.label) + "</option>").join("") + '</select></div>' +
-        '<div class="ad-row"><label>项目名字</label><input class="mcp-in" id="adName" placeholder="给项目起个名（用来建文件夹），如：记账本" value="' + escapeHtml(name) + '"></div>' +
+        (existing ? "" : '<div class="ad-row"><label>项目名字</label><input class="mcp-in" id="adName" placeholder="给项目起个名（用来建文件夹），如：记账本" value="' + escapeHtml(name) + '"></div>') +
         '</div><div class="modal-f"><button class="btn ghost" data-x>取消</button><button class="btn primary" data-next>下一步：生成访谈问题</button></div>';
       el("#adIdea", modal).value = idea;
+      modal.querySelectorAll("#adMode button").forEach((b) => b.addEventListener("click", () => { if (b.hasAttribute("disabled")) return; idea = (el("#adIdea", modal) || {}).value || idea; existing = b.dataset.x2 === "1"; step1(); }));
       el("[data-x]", modal).addEventListener("click", close);
       el("[data-next]", modal).addEventListener("click", async () => {
-        idea = el("#adIdea", modal).value.trim(); typeId = el("#adType", modal).value; name = el("#adName", modal).value.trim();
+        idea = el("#adIdea", modal).value.trim(); typeId = el("#adType", modal).value; const nEl = el("#adName", modal); name = nEl ? nEl.value.trim() : "";
         if (!idea) { el("#adIdea", modal).focus(); return; }
         const btn = el("[data-next]", modal); btn.disabled = true; btn.textContent = "正在出题…";
-        const r = await api.autodevQuestions({ idea, type: typeId });
+        const qIdea = existing ? "（这是在一个现有项目上做二次开发，只针对要新增/改进的功能出澄清问题，别问从零建项目的问题）\n" + idea : idea;
+        const r = await api.autodevQuestions({ idea: qIdea, type: typeId });
         questions = (r && r.questions) || [];
         if (!questions.length) { btn.disabled = false; btn.textContent = "下一步：生成访谈问题"; addNotice("出题失败，请重试", true); return; }
         step2();
@@ -615,24 +649,32 @@
       modal.innerHTML = '<div class="modal-h">🚀 全自动开发 · 第 2 步｜答问题</div><div class="modal-b">' +
         '<p class="modal-desc">回答下面几个问题（<b>不想答的留空</b>，Agent 会自己拿主意）。点「开始」之后就不需要你了，做完叫你验收。</p>' +
         questions.map((x, i) => '<div class="ad-q"><div class="ad-qt">' + (i + 1) + ". " + escapeHtml(x.q) + '</div><textarea class="modal-ta ad-a" rows="2" placeholder="' + escapeHtml(x.hint || "留空 = Agent 自行决定") + '"></textarea></div>').join("") +
-        '<p class="modal-desc ad-warn">⚠️ 全自动模式会在新建的项目文件夹里自动写文件、执行命令（权限=完全访问，只限该项目）。过程随时可点「停止」。</p>' +
-        '</div><div class="modal-f"><button class="btn ghost" data-back>上一步</button><button class="btn primary" data-go>🚀 开始全自动开发</button></div>';
+        '<p class="modal-desc ad-warn">⚠️ 全自动模式会' + (existing ? "在<b>当前项目「" + escapeHtml(state.projectName || "") + "」</b>里" : "在新建的项目文件夹里") + '自动写文件、执行命令（权限=完全访问，只限该项目）。' + (existing ? "会遵循现有代码、尽量不破坏原有功能，但仍建议先 git 提交/备份。" : "") + '过程随时可点「停止」。</p>' +
+        '</div><div class="modal-f"><button class="btn ghost" data-back>上一步</button><button class="btn primary" data-go>🚀 开始' + (existing ? "二次开发" : "全自动开发") + '</button></div>';
       el("[data-back]", modal).addEventListener("click", step1);
       el("[data-go]", modal).addEventListener("click", async () => {
         const answers = [...modal.querySelectorAll(".ad-a")].map((t) => t.value.trim());
-        const btn = el("[data-go]", modal); btn.disabled = true; btn.textContent = "正在创建项目…";
+        const btn = el("[data-go]", modal); btn.disabled = true;
         const meta = metas.find((t) => t.id === typeId) || { label: "自动判断", hint: "" };
-        const pname = name || idea.slice(0, 12);
-        const r = await api.createProjectDir(pname);
-        if (!r) { btn.disabled = false; btn.textContent = "🚀 开始全自动开发"; addNotice("创建项目文件夹失败", true); return; }
-        const qa = questions.map((x, i) => "Q" + (i + 1) + "：" + x.q + "\nA：" + (answers[i] || "（未回答——由你决定，并在需求书里记下选择理由）")).join("\n");
-        const spec = "【项目名】" + pname + "\n【项目类型】" + meta.label + "\n【核心想法】\n" + idea + "\n\n【需求访谈】\n" + qa;
-        await onProjectSwitched(r);
+        const qa = questions.map((x, i) => "Q" + (i + 1) + "：" + x.q + "\nA：" + (answers[i] || "（未回答——由你决定，并在文档里记下选择理由）")).join("\n");
+        let pname, spec;
+        if (existing) {
+          // 二次开发：用当前已打开的项目，不新建文件夹
+          pname = state.projectName || (state.cwd || "").split("/").pop() || "当前项目";
+          spec = "【在现有项目上二次开发】" + pname + "\n【核心想法】\n" + idea + "\n\n【需求访谈】\n" + qa;
+        } else {
+          btn.textContent = "正在创建项目…";
+          pname = name || idea.slice(0, 12);
+          const r = await api.createProjectDir(pname);
+          if (!r) { btn.disabled = false; btn.textContent = "🚀 开始全自动开发"; addNotice("创建项目文件夹失败", true); return; }
+          spec = "【项目名】" + pname + "\n【项目类型】" + meta.label + "\n【核心想法】\n" + idea + "\n\n【需求访谈】\n" + qa;
+          await onProjectSwitched(r);
+        }
         close();
-        state.autodev = { stage: 0, iter: 0, spec, name: pname, hint: meta.hint || "", convId: null, prevPerm: state.permMode, paused: false };
+        state.autodev = { stage: 0, iter: 0, spec, name: pname, hint: meta.hint || "", existing, dir: state.cwd, convId: null, prevPerm: state.permMode, paused: false };
         state.permMode = "full"; api.setSettings({ permMode: "full" }); paintComposerMeta();
         adSave(); adKick();
-        addNotice("🤖 全自动开发已启动：" + pname + "。可以去干别的，做完这里会出验收报告。");
+        addNotice((existing ? "🔧 二次开发已启动：" : "🤖 全自动开发已启动：") + pname + "。可以去干别的，做完这里会出验收报告。");
       });
     }
     step1();
@@ -979,7 +1021,7 @@
     if (state.activeConv) state.runningConvs.add(state.activeConv); // 乐观标记，run_started 会校准
     state.sawDelta = false; state.curMd = null; syncSend();
     showThinking(mode === "plan" ? "规划中…" : "思考中…");
-    api.run(sent, mode, state.permMode, state.activeConv || undefined, imgAtts.length ? imgAtts.map((a) => ({ mimeType: a.mime, data: a.data })) : undefined);
+    api.run(sent, mode, state.permMode, state.activeConv || undefined, imgAtts.length ? imgAtts.map((a) => ({ mimeType: a.mime, data: a.data })) : undefined, doSend._dir || state.cwd);
   }
   /* 发送或排队：当前对话空闲直接发，运行中则入队（Run/Fix/Apply 按钮共用） */
   function sendOrQueue(text) {
@@ -1269,6 +1311,7 @@
     state.cwd = r.cwd; state.projectName = r.cwd.split("/").pop() || r.cwd; state.projects = r.projects || state.projects;
     state.goal = (await api.getGoal()) || "";
     updateHero(); renderProjects(); paintComposerMeta(); goHome(); refreshConvs(); renderTopbar();
+    adDetectResumable(); // 当前项目若有未完成计划、且没有正在跑的自动开发 → 挂出「继续」横幅（内部有 state.autodev 守卫）
   }
   // 顶栏状态条：当前项目 + Git 分支 + 改动数 + 目标（仿 Codex）。
   const FOLDER_SVG = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 6.5C3 5.7 3.7 5 4.5 5h4l2 2h9c.8 0 1.5.7 1.5 1.5v9c0 .8-.7 1.5-1.5 1.5h-15C3.7 19 3 18.3 3 17.5v-11z"/></svg>';
@@ -1311,7 +1354,7 @@
         box.appendChild(b); continue;
       }
       b.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 6.5C3 5.7 3.7 5 4.5 5h4l2 2h9c.8 0 1.5.7 1.5 1.5v9c0 .8-.7 1.5-1.5 1.5h-15C3.7 19 3 18.3 3 17.5v-11z"/></svg><span>' + escapeHtml(p.name) + '</span><button class="c-more p-more" title="更多"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg></button>';
-      b.addEventListener("click", async (ev2) => { if (ev2.target.closest(".p-more")) return; if (anyRunning()) return; const r = await api.openProject(p.path); onProjectSwitched(r); });
+      b.addEventListener("click", async (ev2) => { if (ev2.target.closest(".p-more")) return; const r = await api.openProject(p.path); onProjectSwitched(r); });
       el(".p-more", b).addEventListener("click", (ev2) => { ev2.stopPropagation(); openProjMenu(ev2.currentTarget, p); });
       box.appendChild(b);
     }
@@ -1526,7 +1569,9 @@
         // 主力模型（worker = 当前活跃连接）：明确告诉用户是谁在写代码，并在不是本地时提醒
         '<div class="row"><div class="rmain"><div class="rt">主力模型（写代码）· ' + escapeHtml(curModel || "未知") + '</div><div class="rd">' + (curIsLocal ? "当前是本地模型，扛量省 token —— 正确姿势 👍" : "⚠ 当前主力是 API 模型（不省 token）。想省 token 应把主力切回本地：上面点「本地 oMLX」预设 → 保存并测试。") + '</div></div></div>' +
         '<div class="row"><div class="rmain"><div class="rt">审查 / 接手模型（找问题）</div><div class="rd">用哪个 API 连接审查代码。审查这环模型越强越值（只读 diff、token 少却定质量下限）——建议用 reasoner 档或 Claude，别用 flash。</div></div><select class="mm-select" id="mmReviewer">' + opts + '</select></div>' +
-        '<div class="row"><div class="rmain"><div class="rt">API 先定方案（本地照做）</div><div class="rd">开始写码前，先让上面的 API 模型定好方向/框架/文件结构，本地模型严格照它实现——「思考交给 API、写码交给本地」，最省 token 的分工。输出短，几乎不费 API 额度。</div></div><div class="toggle ' + (mm.autoPlan !== false ? "on" : "") + '" id="mmPlan"></div></div>' +
+        '<div class="row"><div class="rmain"><div class="rt">测试审查模型连接</div><div class="rd" id="mmTestOut" style="white-space:pre-line">点右边按钮，当场发个真实请求，看 API 到底接没接上、失败原因是什么。</div></div><button class="pill-mini" id="mmTest">测试连接</button></div>' +
+        '<div class="row"><div class="rmain"><div class="rt">API 先定项目蓝图（本地照做）</div><div class="rd">每个项目开头，让 API 模型定一份「架构 + 设计系统（配色/间距/组件/精致细节）」蓝图并存盘，本地全程严格遵循——决定成品是「能跑」还是「高级」。<b>每项目只定一次</b>，几乎不费额度、也不易触发限流。</div></div><div class="toggle ' + (mm.autoPlan !== false ? "on" : "") + '" id="mmPlan"></div></div>' +
+        '<div class="row"><div class="rmain"><div class="rt">门面 UI 由 API 亲自精修 <span style="color:var(--amber)">· 费 token</span></div><div class="rd">改了界面后，让强模型按蓝图把 UI 提升到「高级、精致」水准（登录页/首页等门面页最值）。这一步花点 API 额度，但直接决定观感档次——追求成品质量建议开。</div></div><div class="toggle ' + (mm.apiPolishUi ? "on" : "") + '" id="mmPolish"></div></div>' +
         (canQuickSave ? '<div class="row"><div class="rmain"><div class="rt">快捷</div><div class="rd">把当前连接（' + escapeHtml(curModel) + '）直接存为审查模型。</div></div><button class="pill-mini" id="mmQuickSave">存当前连接作审查</button></div>' : "") +
         '<div class="row"><div class="rmain"><div class="rt">审查轮数</div><div class="rd">API 审查→本地修 最多循环几轮，超了才让 API 接手。追求质量可设 1 轮，本地一次修不好就让强模型直接接手。</div></div><div class="segset" id="mmCycles">' + [1, 2, 3].map((n) => '<button data-c="' + n + '" class="' + ((mm.reviewCycles || 2) === n ? "on" : "") + '">' + n + " 轮</button>").join("") + '</div></div>' +
         '<div class="row"><div class="rmain"><div class="rt">最终由 API 接手</div><div class="rd">本地多轮仍没通过审查时，让 API 模型直接把它修好（会消耗一些 API token）。追求「代码完美」建议开。</div></div><div class="toggle ' + (mm.autoEscalate !== false ? "on" : "") + '" id="mmEsc"></div></div>' +
@@ -1535,9 +1580,21 @@
       : "");
     box.querySelectorAll("#mmSeg button").forEach((b) => b.addEventListener("click", async () => { await api.setModelMode({ mode: b.dataset.m }); state.modelMode = b.dataset.m; state.settings.modelMode = b.dataset.m; renderModelMode(box, profs); paintComposerMeta(); }));
     const rev = el("#mmReviewer", box); if (rev) rev.addEventListener("change", () => api.setModelMode({ reviewerProfile: rev.value }));
+    const mt = el("#mmTest", box), mto = el("#mmTestOut", box);
+    if (mt && mto) mt.addEventListener("click", async () => {
+      mt.disabled = true; const old = mt.textContent; mt.textContent = "测试中…";
+      mto.style.color = "var(--muted)"; mto.textContent = "正在给审查模型发送真实请求…";
+      try {
+        const r = await api.testReviewer();
+        if (r.ok) { mto.style.color = "var(--green)"; mto.textContent = "✓ 连接成功（" + (r.name || "") + " · " + (r.model || "") + " · " + r.ms + "ms）回复：" + (r.reply || "（空）"); }
+        else { mto.style.color = "var(--red)"; mto.textContent = "✗ 连接失败" + (r.kind ? "：" + r.kind : "") + "\n" + (r.error || "未知错误"); }
+      } catch (e) { mto.style.color = "var(--red)"; mto.textContent = "✗ 测试出错：" + String(e && e.message || e); }
+      mt.disabled = false; mt.textContent = old;
+    });
     box.querySelectorAll("#mmCycles button").forEach((b) => b.addEventListener("click", async () => { await api.setModelMode({ reviewCycles: +b.dataset.c }); renderModelMode(box, profs); }));
     const esc = el("#mmEsc", box); if (esc) esc.addEventListener("click", async () => { await api.setModelMode({ autoEscalate: !esc.classList.contains("on") }); renderModelMode(box, profs); });
     const pl = el("#mmPlan", box); if (pl) pl.addEventListener("click", async () => { await api.setModelMode({ autoPlan: !pl.classList.contains("on") }); renderModelMode(box, profs); });
+    const po = el("#mmPolish", box); if (po) po.addEventListener("click", async () => { await api.setModelMode({ apiPolishUi: !po.classList.contains("on") }); renderModelMode(box, profs); });
     const qs = el("#mmQuickSave", box);
     if (qs) qs.addEventListener("click", async () => {
       // 一键把当前活跃连接（含钥匙串里的密钥）存成档案，并选为审查模型
@@ -2579,8 +2636,11 @@
         if (saved && saved.cwd === state.cwd && typeof saved.stage === "number") {
           state.autodev = Object.assign(saved, { paused: true });
           adBar(); addNotice("检测到未完成的全自动开发（" + saved.name + "），已暂停待命。点横幅上的「继续」接着跑。");
-        } else if (saved) localStorage.removeItem("autodev");
+        } else if (saved && saved.cwd === state.cwd) localStorage.removeItem("autodev");
+        // 不再因「当前打开的是别的项目」就删掉存档（那会误删进度）；换项目时由 adDetectResumable 从计划文件恢复。
       } catch (e2) { console.warn("agent-ui", e2); }
+      // 内存/存档都没挂上，但当前项目的 docs/开发计划.md 还有没跑完的项 → 从文件恢复出「继续」横幅。
+      if (!state.autodev) { try { await adDetectResumable(); } catch (e2) { console.warn("agent-ui", e2); } }
       const mm = await api.listModels(); state.models = mm.models || []; if (mm.current) state.model = mm.current; paintComposerMeta();
       state.skills = (await api.listSkills()) || [];
       try { state.mcpPrompts = (await api.listMcpPrompts?.()) || []; } catch (e) { console.warn("agent-ui", e); }
