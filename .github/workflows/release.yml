@@ -8,6 +8,10 @@ on:
       - "v*"
   workflow_dispatch:
 
+# 让 GITHUB_TOKEN 有创建 Release、上传安装包的权限
+permissions:
+  contents: write
+
 jobs:
   build:
     strategy:
