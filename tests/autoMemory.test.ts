@@ -427,3 +427,34 @@ test("createAutoMemory: 禁用参数", () => {
   const am = createAutoMemory(mockLLM(""), false);
   assert.ok(am instanceof AutoMemory);
 });
+test("autoMemory writes to the project file when getFile returns one (per-project)", async () => {
+  const { createAutoMemory } = await import("../src/autoMemory.js");
+  const { loadMemory } = await import("../src/memory.js");
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "am-proj-"));
+  const projFile = path.join(dir, "proj.md");
+  const globalFile = path.join(dir, "global.md");
+  process.env.AGENT_MEMORY_FILE = globalFile; // 全局兜底文件
+  try {
+    // 假 LLM：提取出一条记忆
+    const llm = {
+      model: "m",
+      async generateStream() { return (async function* () {})(); },
+      async generate() { return { candidates: [{ content: { parts: [{ text: "- 用户偏好 TypeScript" }] } }] }; },
+    } as unknown as import("../src/llm.js").LLM;
+    const am = createAutoMemory(llm, true, () => projFile); // 指向项目文件
+    const history = [
+      { role: "user" as const, parts: [{ text: "以后都用 TypeScript" }] },
+      { role: "model" as const, parts: [{ text: "好的" }] },
+      { role: "user" as const, parts: [{ text: "继续" }] },
+      { role: "model" as const, parts: [{ text: "完成" }] },
+    ];
+    await am.extractAndSave(history, 2);
+    const proj = await loadMemory(projFile);
+    const glob = await loadMemory(globalFile);
+    assert.ok(proj.includes("TypeScript"), "自动记忆应写进项目文件");
+    assert.ok(!glob.includes("TypeScript"), "不应漏进全局文件");
+  } finally {
+    delete process.env.AGENT_MEMORY_FILE;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

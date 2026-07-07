@@ -660,7 +660,7 @@ async function buildSession(cwd) {
   const subAgents = agentDefs.map((d) => ({ name: d.name, description: d.description }));
   const hooks = await c.hooks.loadHooks(cwd); // 工具执行前后自动运行命令
   const perms = await c.permissions.loadPermissions(cwd); // 细粒度 allow/deny 规则
-  const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, goal: store.goals[cwd] || "", userSystemPrompt: composeUserPrompt(), subAgents, hooks, checkPermission: (t, a) => perms.check(t, a), maxLoops: store.settings.maxLoops || 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: ctxWin, verifyLoop: store.settings.verifyLoop !== false, mutatingTools: CONTROL_TOOLS, autoMemory: c.autoMemory.createAutoMemory(llm) });
+  const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, goal: store.goals[cwd] || "", userSystemPrompt: composeUserPrompt(), subAgents, hooks, checkPermission: (t, a) => perms.check(t, a), maxLoops: store.settings.maxLoops || 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: ctxWin, verifyLoop: store.settings.verifyLoop !== false, mutatingTools: CONTROL_TOOLS, autoMemory: c.autoMemory.createAutoMemory(llm, true, () => memoryFileFor(cwd)) });
   agent.setConfirm(decideApproval);
   const planner = c.runtime.makePlanner(llm, cwd, pc, memory);
   currentSessionId = c.session.newSessionId();
@@ -1621,7 +1621,7 @@ async function runScheduledTask(task) {
     const ctx = c.runtime.buildToolContext(llm, cwd, pc);
     const registry = new c.registry.ToolRegistry(ctx);
     // 无人值守：自动放行（用户创建定时任务时已知悉）。
-    const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, goal: store.goals[cwd] || "", autoApprove: true, maxLoops: 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: await effectiveContextWindow(config), autoMemory: c.autoMemory.createAutoMemory(llm) });
+    const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, goal: store.goals[cwd] || "", autoApprove: true, maxLoops: 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: await effectiveContextWindow(config), autoMemory: c.autoMemory.createAutoMemory(llm, true, () => memoryFileFor(cwd)) });
     let finalText = "", sawDelta = false;
     for await (const ev of agent.run(task.prompt, new AbortController().signal)) {
       if (ev.type === "text_delta") { sawDelta = true; finalText += ev.text; }

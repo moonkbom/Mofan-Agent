@@ -55,10 +55,14 @@ const MEMORY_EXTRACT_PROMPT = `你是一个记忆提取助手。分析以下对�
 export class AutoMemory {
   private readonly llm: LLM;
   private readonly enabled: boolean;
+  // 目标记忆文件解析器：开了「项目独立记忆」时返回项目文件，否则返回 undefined（写全局）。
+  // 用函数而非固定路径，保证设置中途切换也能写到当前正确的文件。
+  private readonly getFile?: () => string | undefined;
 
-  constructor(llm: LLM, enabled = true) {
+  constructor(llm: LLM, enabled = true, getFile?: () => string | undefined) {
     this.llm = llm;
     this.enabled = enabled;
+    this.getFile = getFile;
   }
 
   /**
@@ -81,7 +85,8 @@ export class AutoMemory {
     try {
       // 1. 读取已有记忆
       const loadStart = Date.now();
-      const existing = await loadMemory();
+      const file = this.getFile?.();
+      const existing = await loadMemory(file);
       const existingCount = existing ? existing.split("\n").filter(Boolean).length : 0;
       logger.debug(`[autoMemory] 读取已有记忆 | 耗时=${Date.now() - loadStart}ms | 已有 ${existingCount} 条`);
 
@@ -141,11 +146,11 @@ export class AutoMemory {
       // 7. 持久化
       const saveStart = Date.now();
       for (const memory of deduplicated) {
-        await appendMemory(memory);
+        await appendMemory(memory, file);
         logger.debug(`[autoMemory] 已保存: ${memory}`);
       }
 
-      logger.info(`[autoMemory] 持久化完成 | 耗时=${Date.now() - saveStart}ms | 保存 ${deduplicated.length} 条新记忆 | 总耗时=${Date.now() - startTime}ms | 文件=${memoryPath()}`);
+      logger.info(`[autoMemory] 持久化完成 | 耗时=${Date.now() - saveStart}ms | 保存 ${deduplicated.length} 条新记忆 | 总耗时=${Date.now() - startTime}ms | 文件=${memoryPath(file)}`);
     } catch (err) {
       // 最外层兜底：任何未预期的错误都不影响主流程
       logger.warn(`[autoMemory] 提取流程异常（不影响主任务）| 错误=${err instanceof Error ? err.message : String(err)}`);
@@ -344,6 +349,6 @@ export class AutoMemory {
  * @param llm LLM 实例（用于提取记忆）
  * @param enabled 是否启用自动记忆，默认 true
  */
-export function createAutoMemory(llm: LLM, enabled = true): AutoMemory {
-  return new AutoMemory(llm, enabled);
+export function createAutoMemory(llm: LLM, enabled = true, getFile?: () => string | undefined): AutoMemory {
+  return new AutoMemory(llm, enabled, getFile);
 }
