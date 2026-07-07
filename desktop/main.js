@@ -51,7 +51,7 @@ function saveStore() {
 }
 const store = loadStore();
 store.recentProjects = Array.isArray(store.recentProjects) ? store.recentProjects : [];
-store.settings = Object.assign({ permMode: "default", workMode: "coding", theme: "dark", model: "", customInstructions: "", persona: {}, confineWrites: true, contextBudget: 300000, maxLoops: 200, baseUrl: "", apiKey: "", contextWindow: 0, verifyLoop: true, computerUse: false, computerControl: false, sandboxCmd: true, perProjectMemory: false }, store.settings);
+store.settings = Object.assign({ permMode: "default", workMode: "coding", theme: "dark", model: "", customInstructions: "", persona: {}, confineWrites: true, contextBudget: 300000, maxLoops: 200, baseUrl: "", apiKey: "", contextWindow: 0, verifyLoop: true, computerUse: false, computerControl: false, sandboxCmd: true, perProjectMemory: false, autoPlan: true }, store.settings);
 store.connProfiles = Array.isArray(store.connProfiles) ? store.connProfiles : []; // 保存的连接（本地/API 一键切换）
 store.customPresets = Array.isArray(store.customPresets) ? store.customPresets : []; // 用户自定义供应商预设
 if (store.settings.contextWindow === 1000000) store.settings.contextWindow = 0; // 旧默认迁移：0 = 自动从服务检测
@@ -1457,6 +1457,32 @@ const REVIEW_SYSTEM = [
   "如果改动正确、没有实质问题，只回复一个词：PASS。",
   "如果有问题，用简短的中文编号列表列出「必须修」的问题，每条一句话，指明位置。不要写客套话、不要给完整代码。",
 ].join("\n");
+// API 先定方案（思考交给强模型）：给出方向/框架/结构，本地据此写码。输出短→省 token。
+const PLAN_SYSTEM = [
+  "你是资深软件架构师。下面是用户的开发任务和当前项目现状。请给出一份【简明技术方案】，供另一个模型据此编码。",
+  "包含：1) 整体思路与实现方向；2) 技术/框架选型（若已有项目则沿用其技术栈）；3) 涉及哪些文件/模块、各自职责；4) 关键实现要点与坑；5) 完成后如何验证。",
+  "要求：只给方向与结构，**不要写完整代码**（至多点到关键函数签名/接口）；用简洁中文编号列表；控制在 400 字内，让编码模型能直接照做。",
+].join("\n");
+// 让 API 定方案：返回方案文本（失败返回空串，不挡路）。
+async function runPlan(planner, task, projectCtx) {
+  const contents = [{ role: "user", parts: [{ text: "【开发任务】\n" + task + (projectCtx ? "\n\n【当前项目现状】\n" + projectCtx : "") }] }];
+  try {
+    const resp = await planner.llm.generate(contents, [], PLAN_SYSTEM);
+    return (resp.candidates?.[0]?.content?.parts || []).map((p) => (typeof p.text === "string" ? p.text : "")).join("").trim();
+  } catch (e) { logErr("plan", e); return ""; }
+}
+// 取项目现状摘要（目录树前若干行 + 有无 package.json 等），给定方案当上下文。
+function projectSnapshot(cwd) {
+  const { execFileSync } = require("child_process");
+  try {
+    const files = execFileSync("git", ["-C", cwd, "ls-files"], { encoding: "utf8", timeout: 5000 }).split("\n").filter(Boolean);
+    if (files.length) return "已有文件（" + files.length + " 个，节选）：\n" + files.slice(0, 60).join("\n");
+  } catch (e) { logErr("plan", e); }
+  try {
+    const ls = execFileSync("ls", ["-1", cwd], { encoding: "utf8", timeout: 5000 }).split("\n").filter(Boolean);
+    return ls.length ? "目录内容：\n" + ls.slice(0, 40).join("\n") : "空项目（全新目录）";
+  } catch { return ""; }
+}
 // 跑一轮审查：返回 { pass, text }
 async function runReview(reviewer, userReq, diff) {
   if (!diff || !diff.trim()) return { pass: true, text: "（无代码改动，跳过审查）" };
@@ -1473,6 +1499,7 @@ ipcMain.handle("get-model-mode", () => ({
   reviewerProfile: store.settings.reviewerProfile || "",
   reviewCycles: store.settings.reviewCycles || 2,
   autoEscalate: store.settings.autoEscalate !== false,
+  autoPlan: store.settings.autoPlan !== false,
   profiles: profilesForUi(),
 }));
 ipcMain.handle("set-model-mode", (_e, patch) => {
@@ -1480,6 +1507,7 @@ ipcMain.handle("set-model-mode", (_e, patch) => {
   if (patch && "reviewerProfile" in patch) store.settings.reviewerProfile = String(patch.reviewerProfile || "");
   if (patch && "reviewCycles" in patch) { const n = parseInt(patch.reviewCycles, 10); store.settings.reviewCycles = Number.isFinite(n) && n > 0 ? Math.min(5, n) : 2; }
   if (patch && "autoEscalate" in patch) store.settings.autoEscalate = !!patch.autoEscalate;
+  if (patch && "autoPlan" in patch) store.settings.autoPlan = !!patch.autoPlan;
   saveStore();
   return { ok: true, mode: store.settings.modelMode };
 });
@@ -1705,6 +1733,25 @@ ipcMain.on("run", async (e, payload) => {
       .filter((i) => i && /^image\//.test(String(i.mimeType || "")) && typeof i.data === "string" && i.data.length > 0 && i.data.length < 12 * 1024 * 1024)
       .slice(0, 6)
       .map((i) => ({ mimeType: String(i.mimeType), data: String(i.data) }));
+    const emit = (o) => e.sender.send("event", Object.assign({ convId: runConvId }, o));
+    const localLabel = String((s.config && s.config.model) || "").replace(/^.*\//, "");
+    const engineEv = (side, label, phase) => emit({ type: "engine", who: side, label, phase });
+    // 自动模式「API 定方案 → 本地写码」：先让强模型给出方向/框架，注入本地任务。思考交 API（输出短省 token），产出交本地。
+    if (mode !== "plan" && store.settings.modelMode === "auto" && store.settings.reviewerProfile && store.settings.autoPlan !== false && !abort.signal.aborted) {
+      try {
+        const planner = await buildProfileLLM(store.settings.reviewerProfile);
+        if (planner) {
+          emit({ type: "notice", text: "🧭 " + planner.name + " 正在定方案（方向/框架）…" });
+          engineEv("api", planner.name, "定方案");
+          const plan = await runPlan(planner, input, projectSnapshot(currentCwd));
+          engineEv("local", localLabel, "写码");
+          if (plan && !abort.signal.aborted) {
+            emit({ type: "text", text: "\n\n**🧭 " + planner.name + " 定的技术方案：**\n" + plan + "\n\n_本地模型开始按此方案实现…_\n" });
+            input = "以下【技术方案】是更强的模型为这个任务定好的方向，请严格遵循它来实现（按它的文件划分、技术选型、要点逐条落实）：\n\n" + plan + "\n\n【原始任务】\n" + input;
+          }
+        }
+      } catch (e3) { logErr("plan", e3); }
+    }
     // 记录本地这轮的结束原因：stuck（卡死循环）/ max_loops（步数耗尽）说明「本地搞不定」，触发 API 接手。
     let finishEv = null;
     for await (const ev of runner.run(input, abort.signal, runImages.length ? runImages : undefined)) {
@@ -1716,10 +1763,7 @@ ipcMain.on("run", async (e, payload) => {
     // 路径 A：本地卡死/步数耗尽 → API 接手把任务做完（「本地出错就换人」的核心路径）。
     // 路径 B：本地正常完成且有代码改动 → API 审查 → 本地修（循环）→ 仍不过则 API 接手。
     // 两条路径都用完即弃的隔离会话，主会话始终是本地模型 → 接手结束自动「切回本地」。
-    const emit = (o) => e.sender.send("event", Object.assign({ convId: runConvId }, o));
-    // 实时引擎指示：每次「谁在干活」切换都通知界面（api=远端接手/审查中，local=回到本地）。
-    const localLabel = String((s.config && s.config.model) || "").replace(/^.*\//, "");
-    const engineEv = (side, label, phase) => emit({ type: "engine", who: side, label, phase });
+    // （emit / localLabel / engineEv 已在本轮开头声明，供定方案与接手共用）
     const changed = ((s.ctx && s.ctx.tracker) ? s.ctx.tracker.size : 0) > trackerBefore;
     const autoOn = mode !== "plan" && store.settings.modelMode === "auto" && store.settings.reviewerProfile && !abort.signal.aborted;
     const localFailed = finishEv && (finishEv.reason === "stuck" || finishEv.reason === "max_loops");

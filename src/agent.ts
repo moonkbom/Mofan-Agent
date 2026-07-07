@@ -99,6 +99,8 @@ const LOOP_WINDOW = 6;
 const LOOP_REPEAT = 3;
 /** 卡死探测豁免：这些工具本来就靠反复同参调用轮询（如看后台进程输出），整回合都是它们时不计入签名。 */
 const POLLING_TOOLS = new Set(["bgOutput", "bgList"]);
+/** 「只逛不干」探测：连续这么多回合只跑命令/读文件、一个文件都不写，判定原地空转（区别于重复循环）。 */
+const NO_PROGRESS_LIMIT = 22;
 
 /** 执行前向用户展示的确认请求。 */
 export interface ApprovalRequest {
@@ -367,6 +369,10 @@ export class Agent {
     let finalText = "";
     // 卡死探测：记录每个「有工具调用的回合」的签名，用于识别本地模型反复相同操作的循环。
     const roundSigs: string[] = [];
+    // 「只逛不干」探测：能改文件的会话里，连续多回合只跑命令/读文件、一个文件都不写 = 原地空转。
+    // 只读子 Agent / 计划模式没有改文件工具，天生豁免（它们本就不该写文件）。
+    const canEdit = this.registry.names.some((n) => EDIT_TOOLS.has(n));
+    let roundsSinceEdit = 0;
 
     while (true) {
       if (signal?.aborted) {
@@ -491,6 +497,17 @@ export class Agent {
       // 个回合里出现达 LOOP_REPEAT 次，说明模型在反复做完全相同的操作（典型的无限循环，
       // 如反复读同一文件、反复跑同一条失败命令），提前停止并以 stuck 收尾，交由上层切换更强模型接手。
       if (this.options.loopGuard !== false) {
+        // 「只逛不干」探测：本回合有没有真正改文件；连续太多回合不写文件 = 原地空转，交给更强模型接手。
+        const editedThisRound = calls.some((c) => EDIT_TOOLS.has(c.name ?? ""));
+        roundsSinceEdit = editedThisRound ? 0 : roundsSinceEdit + 1;
+        if (canEdit && roundsSinceEdit >= NO_PROGRESS_LIMIT) {
+          finalText = `（检测到已连续 ${roundsSinceEdit} 轮只查看/执行命令、迟迟没有实际改动文件，疑似原地空转，已提前停止。）`;
+          yield { type: "notice", text: finalText };
+          currentChars = this.appendNoticeAndCommit(contents, currentChars, finalText);
+          yield { type: "finish", reason: "stuck", loops: loop, stuckReason: "no_progress" };
+          this.triggerAutoMemory(contents, loop);
+          break;
+        }
         // 整回合都是轮询类工具（如反复看后台输出）属正常等待，不计入签名。
         const allPolling = calls.every((c) => POLLING_TOOLS.has(c.name ?? ""));
         const sig = allPolling

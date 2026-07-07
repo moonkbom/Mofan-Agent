@@ -1526,6 +1526,7 @@
         // 主力模型（worker = 当前活跃连接）：明确告诉用户是谁在写代码，并在不是本地时提醒
         '<div class="row"><div class="rmain"><div class="rt">主力模型（写代码）· ' + escapeHtml(curModel || "未知") + '</div><div class="rd">' + (curIsLocal ? "当前是本地模型，扛量省 token —— 正确姿势 👍" : "⚠ 当前主力是 API 模型（不省 token）。想省 token 应把主力切回本地：上面点「本地 oMLX」预设 → 保存并测试。") + '</div></div></div>' +
         '<div class="row"><div class="rmain"><div class="rt">审查 / 接手模型（找问题）</div><div class="rd">用哪个 API 连接审查代码。审查这环模型越强越值（只读 diff、token 少却定质量下限）——建议用 reasoner 档或 Claude，别用 flash。</div></div><select class="mm-select" id="mmReviewer">' + opts + '</select></div>' +
+        '<div class="row"><div class="rmain"><div class="rt">API 先定方案（本地照做）</div><div class="rd">开始写码前，先让上面的 API 模型定好方向/框架/文件结构，本地模型严格照它实现——「思考交给 API、写码交给本地」，最省 token 的分工。输出短，几乎不费 API 额度。</div></div><div class="toggle ' + (mm.autoPlan !== false ? "on" : "") + '" id="mmPlan"></div></div>' +
         (canQuickSave ? '<div class="row"><div class="rmain"><div class="rt">快捷</div><div class="rd">把当前连接（' + escapeHtml(curModel) + '）直接存为审查模型。</div></div><button class="pill-mini" id="mmQuickSave">存当前连接作审查</button></div>' : "") +
         '<div class="row"><div class="rmain"><div class="rt">审查轮数</div><div class="rd">API 审查→本地修 最多循环几轮，超了才让 API 接手。追求质量可设 1 轮，本地一次修不好就让强模型直接接手。</div></div><div class="segset" id="mmCycles">' + [1, 2, 3].map((n) => '<button data-c="' + n + '" class="' + ((mm.reviewCycles || 2) === n ? "on" : "") + '">' + n + " 轮</button>").join("") + '</div></div>' +
         '<div class="row"><div class="rmain"><div class="rt">最终由 API 接手</div><div class="rd">本地多轮仍没通过审查时，让 API 模型直接把它修好（会消耗一些 API token）。追求「代码完美」建议开。</div></div><div class="toggle ' + (mm.autoEscalate !== false ? "on" : "") + '" id="mmEsc"></div></div>' +
@@ -1536,6 +1537,7 @@
     const rev = el("#mmReviewer", box); if (rev) rev.addEventListener("change", () => api.setModelMode({ reviewerProfile: rev.value }));
     box.querySelectorAll("#mmCycles button").forEach((b) => b.addEventListener("click", async () => { await api.setModelMode({ reviewCycles: +b.dataset.c }); renderModelMode(box, profs); }));
     const esc = el("#mmEsc", box); if (esc) esc.addEventListener("click", async () => { await api.setModelMode({ autoEscalate: !esc.classList.contains("on") }); renderModelMode(box, profs); });
+    const pl = el("#mmPlan", box); if (pl) pl.addEventListener("click", async () => { await api.setModelMode({ autoPlan: !pl.classList.contains("on") }); renderModelMode(box, profs); });
     const qs = el("#mmQuickSave", box);
     if (qs) qs.addEventListener("click", async () => {
       // 一键把当前活跃连接（含钥匙串里的密钥）存成档案，并选为审查模型

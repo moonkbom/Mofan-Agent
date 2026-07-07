@@ -723,3 +723,46 @@ test("makeDelegate runs a sub-agent with injected window opts, returns its resul
   const out = await delegate("调研一下这个目录");
   assert.equal(out, "子任务完成");
 });
+
+// ── 「只逛不干」探测（no_progress）──────────────────────────────
+test("no-progress guard: many command/read rounds without editing → stuck", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agent-noprog-"));
+  try {
+    await fs.writeFile(path.join(dir, "a.txt"), "x");
+    // 造 30 轮各不相同的 executeCommand（ls 不同路径），一次都不写文件——不会被“重复循环”抓到，但应被“只逛不干”抓到。
+    const script = [];
+    for (let i = 0; i < 30; i++) script.push([callChunk("executeCommand", { command: "ls dir" + i })]);
+    script.push([textChunk("done")]);
+    const { llm } = mockLLM(script);
+    const agent = new Agent(llm, new ToolRegistry({ cwd: dir }), { cwd: dir });
+    let finish = null;
+    for await (const ev of agent.run("到处看看")) {
+      if (ev.type === "finish") finish = { reason: ev.reason, stuckReason: ev.stuckReason };
+    }
+    assert.equal(finish.reason, "stuck");
+    assert.equal(finish.stuckReason, "no_progress");
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("no-progress guard does NOT fire when the agent edits files along the way", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agent-prog-"));
+  try {
+    // 每隔几轮就写一次文件（有真实进展），不该被误判空转。
+    const script = [];
+    for (let i = 0; i < 30; i++) {
+      script.push([callChunk("executeCommand", { command: "ls " + i })]);
+      if (i % 4 === 0) script.push([callChunk("writeFile", { path: "f" + i + ".txt", content: "c" + i })]);
+    }
+    script.push([textChunk("完成")]);
+    const { llm } = mockLLM(script);
+    const agent = new Agent(llm, new ToolRegistry({ cwd: dir }), { cwd: dir, maxLoops: 100 });
+    agent.setConfirm(async () => true);
+    let finish = null;
+    for await (const ev of agent.run("边看边写")) { if (ev.type === "finish") finish = ev.reason; }
+    assert.equal(finish, "final");
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
