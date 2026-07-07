@@ -30,6 +30,32 @@
   body.light .composer { box-shadow: 0 0 0 1px rgba(0,0,0,.08); }
   body.light .composer:focus-within { box-shadow: 0 0 0 1px rgba(0,0,0,.22); }
 
+  /* ═══ 冰蓝白（浅色，配 logo 冰蓝）：随 light 类叠加，覆盖成冰蓝调 ═══ */
+  body.iceblue {
+    --bg: #f6fbfd; --sidebar: #eaf3f8; --panel: #ffffff; --composer: #ffffff;
+    --hover: rgba(15,120,170,.06); --active: rgba(15,120,170,.11);
+    --border: rgba(15,90,130,.13); --border2: rgba(15,90,130,.22);
+    --text: #0e2a38; --muted: #4e6b7c; --faint: #7c97a6; --dim: #a9c1ce;
+    --green: #2e9e6b; --red: #d0574a; --amber: #b9841c; --link: #0fa5d4; --blue: #0fa5d4;
+  }
+  body.iceblue .menu, body.iceblue .modal { background: #ffffff; }
+  body.iceblue .u-bubble { background: #ffffff; color: #0e2a38; border: 1px solid rgba(15,90,130,.14); }
+  body.iceblue .send:hover:not(:disabled) { background: #0b8fbc; }
+  body.iceblue .send:disabled { background: #cfe1eb; color: #8aa9b8; }
+  body.iceblue ::-webkit-scrollbar-thumb { background: rgba(15,90,130,.18); background-clip: content-box; }
+
+  /* ═══ 冰蓝黑（深色，配 logo 冰蓝）：冷调深蓝三阶 + 亮冰蓝主色 ═══ */
+  body.icedark {
+    --bg: #0d1620; --sidebar: #0a121b; --panel: #152230; --composer: #182634;
+    --hover: rgba(120,200,240,.07); --active: rgba(120,200,240,.13);
+    --border: rgba(120,200,240,.1); --border2: rgba(120,200,240,.18);
+    --text: #e6f2f9; --muted: #8aa4b6; --faint: #5e7a8c; --dim: #3e5568;
+    --green: #4ade80; --red: #f87171; --amber: #fbbf24; --link: #3fc6f0; --blue: #3fc6f0;
+  }
+  body.icedark .send { color: #08131c; }
+  body.icedark .send:hover:not(:disabled) { background: #7fdbf5; }
+  body.icedark .u-bubble { background: #152230; }
+
   /* ═══════════ Codex 主题（body.codex）：像素级对标 Codex 桌面版 ═══════════
      设计原则：中性冷灰四阶背景（拒绝纯黑一贴到底）、无品牌色点缀（主按钮白底黑字）、
      链接淡蓝、聚焦用白色细环而非彩色光晕、代码面永远最深（#0a0a0a）。 */

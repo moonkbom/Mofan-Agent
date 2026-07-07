@@ -51,7 +51,9 @@ function saveStore() {
 }
 const store = loadStore();
 store.recentProjects = Array.isArray(store.recentProjects) ? store.recentProjects : [];
-store.settings = Object.assign({ permMode: "default", workMode: "coding", theme: "dark", model: "", customInstructions: "", persona: {}, confineWrites: true, contextBudget: 300000, maxLoops: 200, baseUrl: "", apiKey: "", contextWindow: 0, verifyLoop: true, computerUse: false, computerControl: false, sandboxCmd: true, perProjectMemory: false, autoPlan: true }, store.settings);
+store.settings = Object.assign({ permMode: "default", workMode: "coding", theme: "iceblue", model: "", customInstructions: "", persona: {}, confineWrites: true, contextBudget: 300000, maxLoops: 200, baseUrl: "", apiKey: "", contextWindow: 0, verifyLoop: true, computerUse: false, computerControl: false, sandboxCmd: true, perProjectMemory: false, autoPlan: true }, store.settings);
+// 一次性迁移：把默认主题切到「冰蓝白」（老用户已存过 theme，故显式迁移一次；之后用户可自由改）。
+if (!store.settings.themeMigratedIceblue) { store.settings.theme = "iceblue"; store.settings.themeMigratedIceblue = true; saveStore(); }
 store.connProfiles = Array.isArray(store.connProfiles) ? store.connProfiles : []; // 保存的连接（本地/API 一键切换）
 store.customPresets = Array.isArray(store.customPresets) ? store.customPresets : []; // 用户自定义供应商预设
 if (store.settings.contextWindow === 1000000) store.settings.contextWindow = 0; // 旧默认迁移：0 = 自动从服务检测
@@ -2088,7 +2090,7 @@ function createWindow() {
   const isHud = entry.includes("hud");
   win = new BrowserWindow({
     width: isHud ? 1440 : 1240, height: isHud ? 900 : 820, minWidth: 940, minHeight: 620,
-    title: "Mofan", backgroundColor: isHud ? "#0B0F1A" : (store.settings.theme === "codex" ? "#0d0d0d" : store.settings.theme === "light" ? "#faf9f5" : "#262624"), // 经典界面首绘底色跟随主题，避免启动闪色
+    title: "Mofan", backgroundColor: isHud ? "#0B0F1A" : ({ iceblue: "#f6fbfd", icedark: "#0d1620", light: "#faf9f5", codex: "#0d0d0d" }[store.settings.theme] || "#262624"), // 经典界面首绘底色跟随主题，避免启动闪色
     titleBarStyle: "hiddenInset", trafficLightPosition: { x: 18, y: 18 },
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false },
   });

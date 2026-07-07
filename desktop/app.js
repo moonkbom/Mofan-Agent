@@ -1684,11 +1684,11 @@
       el("#verifyTog", body).addEventListener("click", async () => { const nv = !(state.settings.verifyLoop !== false); state.settings.verifyLoop = nv; await api.setSettings({ verifyLoop: nv }); renderSetBody(); });
       el("#sandboxTog", body).addEventListener("click", async () => { const nv = !(state.settings.sandboxCmd !== false); state.settings.sandboxCmd = nv; await api.setSettings({ sandboxCmd: nv }); renderSetBody(); });
     } else if (setPage === "appearance") {
-      const cur = state.settings.theme || "dark";
+      const cur = state.settings.theme || "iceblue";
       const opt = (id, label, desc) => '<div class="card theme-card ' + (cur === id ? "sel" : "") + '" data-theme="' + id + '"><div class="ct">' + label + '</div><div class="cd">' + desc + "</div></div>";
       body.innerHTML = '<h1 class="set-title">外观</h1>' +
         '<div class="set-section">主题</div><p class="set-sub">选择界面配色</p>' +
-        '<div class="cards" id="themeCards">' + opt("system", "跟随系统", "随系统深浅色自动切换") + opt("light", "浅色", "暖纸白 · 珊瑚橙") + opt("dark", "Claude 暖色", "暖纸深色 · 珊瑚橙点缀") + opt("codex", "Codex 深灰", "中性深灰 · 白色主按钮 · 冷调代码") + "</div>" +
+        '<div class="cards" id="themeCards">' + opt("iceblue", "冰蓝白 · 默认", "清爽白底 · 冰蓝主色（配 logo）") + opt("icedark", "冰蓝黑", "冷调深蓝 · 亮冰蓝主色（配 logo）") + opt("system", "跟随系统", "随系统深浅色自动切换") + opt("light", "浅色", "暖纸白 · 珊瑚橙") + opt("dark", "Claude 暖色", "暖纸深色 · 珊瑚橙点缀") + opt("codex", "Codex 深灰", "中性深灰 · 白色主按钮 · 冷调代码") + "</div>" +
         '<div class="set-section">代码高亮</div>' +
         '<div class="rows"><div class="row"><div class="rmain"><div class="rt">语法高亮</div><div class="rd">highlight.js · 代码块保持深色以获得最佳对比</div></div><div class="toggle on locked"></div></div></div>' +
         '<div class="set-section">字号</div>' +
@@ -2537,12 +2537,15 @@
   /* ── 主题（浅色 / 深色 / 跟随系统）── */
   const mql = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
   function applyTheme(theme) {
-    theme = theme || state.settings.theme || "dark";
-    let light = theme === "light";
+    theme = theme || state.settings.theme || "iceblue";
+    // 冰蓝白属浅色系（叠加 light 类复用浅色行为，再由 body.iceblue 覆盖成冰蓝）
+    let light = theme === "light" || theme === "iceblue";
     if (theme === "system") light = !!(mql && mql.matches);
     document.body.classList.toggle("light", light);
     // Codex 主题：中性深灰 + 白色主按钮 + 冷调代码块（与 light 互斥，属深色系）
     document.body.classList.toggle("codex", theme === "codex" && !light);
+    document.body.classList.toggle("iceblue", theme === "iceblue"); // 冰蓝白
+    document.body.classList.toggle("icedark", theme === "icedark"); // 冰蓝黑
   }
   if (mql) mql.addEventListener("change", () => { if ((state.settings.theme || "dark") === "system") applyTheme("system"); });
   /* ── 字号（设置→外观）：UI 基准字号 + 代码块/终端字号，用 CSS 变量全局生效 ── */
