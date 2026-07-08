@@ -100,7 +100,7 @@ contextBridge.exposeInMainWorld("agentAPI", {
   gitStatus: () => ipcRenderer.invoke("git-status"),
   readConfig: () => ipcRenderer.invoke("read-config"),
   envInfo: () => ipcRenderer.invoke("env-info"),
-  run: (prompt, mode, permMode, convId, images, projectDir) => ipcRenderer.send("run", { prompt, mode, permMode, convId, images, projectDir }),
+  run: (prompt, mode, permMode, convId, images, projectDir, engine) => ipcRenderer.send("run", { prompt, mode, permMode, convId, images, projectDir, engine }),
   readImageBase64: (p) => ipcRenderer.invoke("read-image-base64", p),
   interrupt: (convId) => ipcRenderer.send("interrupt", convId),
   rewindHistory: (userIndex) => ipcRenderer.invoke("rewind-history", userIndex),

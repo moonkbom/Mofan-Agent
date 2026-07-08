@@ -63,6 +63,8 @@
   const isConvRunning = (id) => !!id && state.runningConvs.has(id);
   const anyRunning = () => state.runningConvs.size > 0;
   const activeRunning = () => isConvRunning(state.activeConv);
+  // 全自动开发正在「本项目」跑（未暂停）——即使运行对话与当前视图暂时对不齐，也据此把发送键显示成「运行中」。
+  const adBusy = () => !!(state.autodev && !state.autodev.paused && state.autodev.dir === state.cwd);
   let attSeq = 0;
   const PERM = {
     default: { label: "默认", desc: "改动前征求你同意", warn: false },
@@ -161,12 +163,13 @@
         }
         e.preventDefault();
         if (trySaveMemory(inst)) return;
-        if (activeRunning()) queueMessage(ta.value);
+        if (activeRunning() || adBusy()) queueMessage(ta.value);
         else doSend(ta.value);
       }
     });
     send.addEventListener("click", () => {
       if (activeRunning()) { api.interrupt(state.activeConv); return; }
+      if (adBusy()) { if (state.autodev.convId) api.interrupt(state.autodev.convId); return; } // 全自动开发在跑：停止键中断它当前那一步
       if (trySaveMemory(inst)) return;
       doSend(ta.value);
     });
@@ -249,8 +252,8 @@
   function mountDock() { $("dockComposer").innerHTML = ""; const dock = buildComposer($("dockComposer")); composers.splice(0, composers.length, homeInst, dock); paintComposerMeta(); }
   function syncSend() {
     const hasAtt = state.attachments.length > 0;
-    // 只有正看着运行中的对话才显示停止键；在别的对话里正常显示发送（发送时会提示等待）。
-    const stopMode = activeRunning();
+    // 正看着运行中的对话，或本项目全自动开发正在跑 → 显示停止键（呼吸圈）；否则正常显示发送。
+    const stopMode = activeRunning() || adBusy();
     for (const c of composers) {
       c.send.disabled = stopMode ? false : (c.ta.value.trim() === "" && !hasAtt);
       el(".i-send", c.host).style.display = stopMode ? "none" : "block";
@@ -542,15 +545,39 @@
   function adBar() {
     const bar = $("autodevBar"); if (!bar) return;
     const ad = state.autodev;
-    if (!ad) { bar.className = ""; bar.innerHTML = ""; return; }
+    // 没有自动开发，或它属于「别的项目」→ 当前项目视图不显示横幅（流水线仍在它自己项目后台跑，切回去才显示）。
+    if (!ad || ad.dir !== state.cwd) { bar.className = ""; bar.innerHTML = ""; syncSend(); return; }
     bar.className = "show";
-    bar.innerHTML = '<div class="ad-strip' + (ad.paused ? " paused" : "") + '"><span>🤖</span><span class="ad-t">' + (ad.existing ? "二次开发" : "全自动开发") + " · " + escapeHtml(ad.name) + '</span><span class="ad-s">阶段 ' + (ad.stage + 1) + "/5 " + adStageLabel(ad) + (ad.stage === 3 ? "（第 " + (ad.iter + 1) + " 项）" : "") + (ad.paused ? " · ⏸ 已暂停" : "") + '</span>' + (ad.paused ? '<button class="pill-mini" data-ad="go">继续</button>' : "") + '<button class="pill-mini" data-ad="stop">停止</button></div>';
+    const stage3 = ad.stage === 3 ? "（" + (ad.curItem ? escapeHtml(ad.curItem) + (typeof ad.leftN === "number" ? " · 剩 " + ad.leftN + " 项" : "") : "第 " + (ad.iter + 1) + " 项") + "）" : "";
+    bar.innerHTML = '<div class="ad-strip' + (ad.paused ? " paused" : "") + '"><span>🤖</span><span class="ad-t">' + (ad.existing ? "二次开发" : "全自动开发") + " · " + escapeHtml(ad.name) + '</span><span class="ad-s">阶段 ' + (ad.stage + 1) + "/5 " + adStageLabel(ad) + stage3 + (ad.paused ? " · ⏸ 已暂停" : "") + '</span>' + (ad.paused ? '<button class="pill-mini" data-ad="go">继续</button>' : "") + '<button class="pill-mini" data-ad="stop">停止</button></div>';
     const go = bar.querySelector('[data-ad="go"]');
     if (go) go.addEventListener("click", () => { const a = state.autodev; if (!a || activeRunning()) return; a.paused = false; a.retry = 0; adSave(); adKick(); });
     bar.querySelector('[data-ad="stop"]').addEventListener("click", () => {
       if (activeRunning()) api.interrupt(state.activeConv || undefined);
+      else if (ad.convId) api.interrupt(ad.convId); // 后台续跑时也能真正中断当前那一步
       adFinish("已停止全自动开发。项目文件都在 " + state.cwd + "，随时可以在对话里继续。");
     });
+    syncSend(); // 横幅每次刷新都让发送键跟着同步「运行中」状态
+  }
+  // 从开发计划里取「最靠前的未勾选项」的短名（去掉冒号后的实现细节），显示在横幅上——让用户看清正在做计划的哪一项、还剩几项。
+  function adItemName(content) {
+    const m = content.match(/^\s*[-*] \[ \]\s*(.+)$/m);
+    if (!m) return "";
+    let t = m[1].trim().replace(/[*_`]/g, "");
+    const c = t.search(/[:：]/); if (c > 0) t = t.slice(0, c).trim();
+    return t.length > 28 ? t.slice(0, 28) + "…" : t;
+  }
+  async function adRefreshCurItem() {
+    const ad = state.autodev; if (!ad || ad.stage !== 3) return;
+    try {
+      const r = await api.readProjectFile("docs/开发计划.md");
+      if (r && r.ok && r.content) {
+        ad.curItem = adItemName(r.content);
+        ad.leftN = (r.content.match(/^\s*[-*] \[ \]/gm) || []).length;
+        ad.doneN = (r.content.match(/^\s*[-*] \[[xX]\]/gm) || []).length;
+        adBar();
+      }
+    } catch (e) { /* 读不到就维持原样 */ }
   }
   // 结束（完成/停止共用）：清状态并恢复启动前的权限档位。
   function adFinish(msg) {
@@ -561,12 +588,15 @@
   function adKick() {
     const ad = state.autodev; if (!ad || ad.paused) return;
     adBar();
+    if (ad.stage === 3) adRefreshCurItem(); // 阶段3：把横幅刷成真实的「当前计划项 · 剩 N 项」
     const dir = ad.dir || state.cwd; // 全自动开发始终跑在它自己的项目，哪怕用户切去看别的项目
-    if (!ad.convId || ad.convId === state.activeConv) { doSend._dir = dir; try { doSend(adPrompt(ad)); } finally { doSend._dir = null; } }
+    // 分工：只有「逐项实现」（阶段3，批量干活）用本地模型；需求拆解/架构骨架/拆计划/验收（想清楚）全交给强模型。
+    const engine = ad.stage === 3 ? undefined : "strong";
+    if (!ad.convId || ad.convId === state.activeConv) { doSend._dir = dir; doSend._engine = engine; try { doSend(adPrompt(ad)); } finally { doSend._dir = null; doSend._engine = null; } }
     else {
       // 用户切去看别的对话/项目了：本阶段直接在后台在它自己的项目里续跑，不打扰当前视图、不串项目。
       state.runningConvs.add(ad.convId); renderConvs();
-      api.run(adPrompt(ad), "chat", "full", ad.convId, undefined, dir);
+      api.run(adPrompt(ad), "chat", "full", ad.convId, undefined, dir, engine);
     }
   }
   async function adAdvance(reason) {
@@ -597,20 +627,34 @@
   }
   // 断点续跑：真实进度写在 docs/开发计划.md 的勾选里。哪怕内存状态/横幅丢了（重启、切项目、链路中断），
   // 只要当前项目的计划里还有未勾选项，就重建自动开发状态（阶段3）挂成「已暂停」，让用户点「继续」接着跑。
+  // 断点续跑：以项目文件为准判断做到哪一步（最可靠），localStorage 存档只作最早期兜底。任何阶段停了都能点「继续」接着跑。
   async function adDetectResumable() {
     if (state.autodev) return; // 已有活动/暂停的自动开发，不重复挂
-    let plan = null;
-    try { plan = await api.readProjectFile("docs/开发计划.md"); } catch (e) { return; }
-    if (!plan || !plan.ok || !plan.content) return;
-    const left = (plan.content.match(/^\s*[-*] \[ \]/gm) || []).length;
-    const done = (plan.content.match(/^\s*[-*] \[[xX]\]/gm) || []).length;
-    if (left <= 0) return; // 全勾完了，没有可续的
-    // 判新建 / 二次开发：有《新增需求》说明是二次开发，否则按新建（有《需求书》）。
-    let existing = false;
-    try { const ex = await api.readProjectFile("docs/新增需求.md"); existing = !!(ex && ex.ok && ex.content); } catch (e) {}
-    state.autodev = { stage: 3, iter: 0, spec: "", name: state.projectName, existing, dir: state.cwd, convId: null, paused: true, retry: 0, resumed: true };
-    adSave(); adBar();
-    addNotice("检测到「" + state.projectName + "」有未完成的自动开发计划（已完成 " + done + " 项，剩 " + left + " 项）。点上方横幅的「继续」即可接着自动跑完。", true);
+    const readDoc = async (p) => { try { const r = await api.readProjectFile(p); return (r && r.ok && r.content) ? r.content : null; } catch (e) { return null; } };
+    const hang = (stage, extra, notice) => { state.autodev = Object.assign({ stage, iter: 0, spec: "", name: state.projectName, dir: state.cwd, convId: null, paused: true, retry: 0, resumed: true }, extra); adSave(); adBar(); addNotice(notice, true); };
+    // ① 逐项实现：docs/开发计划.md 还有未勾选项 → 从阶段4恢复（全勾完 = 完工，不提示）。
+    const planC = await readDoc("docs/开发计划.md");
+    if (planC) {
+      const left = (planC.match(/^\s*[-*] \[ \]/gm) || []).length;
+      const done = (planC.match(/^\s*[-*] \[[xX]\]/gm) || []).length;
+      if (left <= 0) return; // 全部完工
+      const existing = !!(await readDoc("docs/新增需求.md"));
+      hang(3, { existing, curItem: adItemName(planC), leftN: left, doneN: done }, "检测到「" + state.projectName + "」有未完成的自动开发计划（已完成 " + done + " 项，剩 " + left + " 项，下一项：" + (adItemName(planC) || "?") + "）。点上方横幅的「继续」即可接着自动跑完。");
+      return;
+    }
+    // ② 需求书/骨架已有、但还没拆出开发计划 → 从阶段3（拆计划）恢复。
+    const newReq = await readDoc("docs/新增需求.md");
+    if (newReq || await readDoc("docs/需求书.md")) {
+      hang(2, { existing: !!newReq }, "检测到「" + state.projectName + "」的自动开发已写好需求、搭好骨架，还差「拆计划 → 逐项实现」。点上方横幅的「继续」接着跑。");
+      return;
+    }
+    // ③ 更早期（需求书都还没写好）：靠 localStorage 存档恢复。
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem("autodev") || "null"); } catch (e) {}
+    if (saved && saved.cwd === state.cwd && typeof saved.stage === "number" && saved.stage < 2) {
+      state.autodev = Object.assign(saved, { paused: true, convId: null, retry: 0 }); // convId 置空 → 点「继续」是前台跑、看得见输出
+      adBar(); addNotice("检测到「" + state.projectName + "」有未完成的全自动开发（阶段 " + (saved.stage + 1) + "/5 " + adStageLabel(saved) + "），已暂停待命。点上方横幅的「继续」接着跑。", true);
+    }
   }
   async function openAutodevWizard() {
     const metas = (await api.autodevMeta()) || [];
@@ -1019,9 +1063,10 @@
     const mode = state.planOnce ? "plan" : "chat";
     state.planOnce = false; paintComposerMeta();
     if (state.activeConv) state.runningConvs.add(state.activeConv); // 乐观标记，run_started 会校准
+    state.startingConv = true; // 标记：这是用户主动发起的前台运行，只有它能在 run_started 时认领当前视图（后台/别项目的运行不抢）
     state.sawDelta = false; state.curMd = null; syncSend();
     showThinking(mode === "plan" ? "规划中…" : "思考中…");
-    api.run(sent, mode, state.permMode, state.activeConv || undefined, imgAtts.length ? imgAtts.map((a) => ({ mimeType: a.mime, data: a.data })) : undefined, doSend._dir || state.cwd);
+    api.run(sent, mode, state.permMode, state.activeConv || undefined, imgAtts.length ? imgAtts.map((a) => ({ mimeType: a.mime, data: a.data })) : undefined, doSend._dir || state.cwd, doSend._engine || undefined);
   }
   /* 发送或排队：当前对话空闲直接发，运行中则入队（Run/Fix/Apply 按钮共用） */
   function sendOrQueue(text) {
@@ -1091,23 +1136,23 @@
     // 后台继续跑：记录本次运行属于哪个对话；切走后它的事件不画进当前视图。
     if (ev.type === "run_started") {
       if (state.engine) { state.engine = null; paintComposerMeta(); }
-      if (!ev.convId || !state.activeConv || ev.convId === state.activeConv) { lastToolFailed = false; setPhase("thinking"); }
       if (ev.convId) {
-        // 校准：实际运行的对话 ID 与乐观标记不同（竞态）→ 以真实为准，防止事件被误滤、停止失灵。
-        if (state.activeConv && state.activeConv !== ev.convId && state.runningConvs.has(state.activeConv) && !state.runningConvs.has(ev.convId)) {
-          state.runningConvs.delete(state.activeConv);
-          state.activeConv = ev.convId;
-        }
         state.runningConvs.add(ev.convId);
-        if (!state.activeConv) state.activeConv = ev.convId;
+        // 只有用户刚主动发起的前台运行才认领当前视图/控制权；后台运行（切走的项目、自动开发后台续跑、别的对话）不抢当前视图。
+        if (state.startingConv) {
+          if (state.activeConv && state.activeConv !== ev.convId && state.runningConvs.has(state.activeConv)) state.runningConvs.delete(state.activeConv); // 撤掉乐观误标
+          state.activeConv = ev.convId;
+          state.startingConv = false;
+        }
         // 全自动开发：把流水线绑到它实际运行的对话上（后续阶段据此续跑/过滤）。
         if (state.autodev && !state.autodev.convId) { state.autodev.convId = ev.convId; adSave(); }
       }
-      renderConvs(); syncSend(); return;
+      if (!ev.convId || ev.convId === state.activeConv) { lastToolFailed = false; setPhase("thinking"); }
+      refreshConvs(); syncSend(); return; // 重新拉一遍会话列表：新开的对话立刻出现在侧栏
     }
     // 全自动开发：记录本阶段的结束原因（必须在对话过滤之前——用户切去别的对话也要记）。
     if (ev.type === "finish" && state.autodev && ev.convId && state.autodev.convId === ev.convId) state.adReason = ev.reason;
-    if (ev.convId && state.activeConv && ev.convId !== state.activeConv) return;
+    if (ev.convId && ev.convId !== state.activeConv) return; // 只画「正在看的对话」的事件；activeConv 为空（主页）时任何带 convId 的运行都不画进来
     switch (ev.type) {
       case "loop": state.sawDelta = false; state.curMd = null; setPhase(lastToolFailed ? "fixing" : "thinking"); break;
       case "text_delta": hideThinking(); state.sawDelta = true; appendBot(ev.text); break;
@@ -1126,6 +1171,7 @@
     flushPaint();
     if (state.engine) { state.engine = null; paintComposerMeta(); }
     if (doneConv) state.runningConvs.delete(doneConv); else state.runningConvs.clear();
+    state.startingConv = false; // 本次运行已结束，清掉前台认领标记
     refreshConvs(); renderTopbar(); refreshUndo(); syncSend();
     // 全自动开发：本阶段跑完 → 推进流水线（优先于消息队列；切到别的对话也照常推进）。
     if (state.autodev && doneConv && state.autodev.convId === doneConv) {
@@ -1308,9 +1354,13 @@
 
   async function onProjectSwitched(r) {
     if (!r) return;
-    state.cwd = r.cwd; state.projectName = r.cwd.split("/").pop() || r.cwd; state.projects = r.projects || state.projects;
+    state.cwd = r.cwd; state.projects = r.projects || state.projects;
+    // 项目名优先用「存储的显示名」（和侧栏一致），没有再退回文件夹名——否则重命名过的项目会出现「侧栏名≠顶部名」。
+    const knownProj = (state.projects || []).find((p) => p.path === r.cwd);
+    state.projectName = (knownProj && knownProj.name) || r.cwd.split("/").pop() || r.cwd;
+    state.activeConv = null; // 换项目 = 换视图：断开对上一个项目对话的指向，避免它「在跑」的状态渗到新项目的按钮/线程里
     state.goal = (await api.getGoal()) || "";
-    updateHero(); renderProjects(); paintComposerMeta(); goHome(); refreshConvs(); renderTopbar();
+    updateHero(); renderProjects(); paintComposerMeta(); goHome(); refreshConvs(); renderTopbar(); adBar();
     adDetectResumable(); // 当前项目若有未完成计划、且没有正在跑的自动开发 → 挂出「继续」横幅（内部有 state.autodev 守卫）
   }
   // 顶栏状态条：当前项目 + Git 分支 + 改动数 + 目标（仿 Codex）。
@@ -1331,7 +1381,8 @@
     // Git 分支异步补上
     if (state.projectName) api.gitStatus().then((r) => {
       if (!r || !r.ok || box !== $("tbStatus")) return;
-      const branch = '<span class="tb-chip">' + BRANCH_SVG + "<span>" + escapeHtml(r.branch || "—") + "</span>" + (r.files.length ? ' <span class="tb-dim">' + r.files.length + " 改动</span>" : "") + "</span>";
+      box.querySelectorAll(".tb-branch").forEach((e) => e.remove()); // 幂等：先清掉已有的分支芯片，避免重复渲染出「两个 master」
+      const branch = '<span class="tb-chip tb-branch">' + BRANCH_SVG + "<span>" + escapeHtml(r.branch || "—") + "</span>" + (r.files.length ? ' <span class="tb-dim">' + r.files.length + " 改动</span>" : "") + "</span>";
       el(".tb-chip.proj", box).insertAdjacentHTML("afterend", branch);
     }).catch(() => {});
   }
@@ -1398,7 +1449,7 @@
     }));
   }
   const relTime = (iso) => { if (!iso) return ""; const d = (Date.now() - new Date(iso).getTime()) / 1000; if (d < 3600) return Math.max(1, Math.floor(d / 60)) + " 分钟"; if (d < 86400) return Math.floor(d / 3600) + " 小时"; if (d < 86400 * 7) return Math.floor(d / 86400) + " 天"; return Math.floor(d / 604800) + " 周"; };
-  async function refreshConvs() { state.convs = (await api.listSessions()) || []; renderConvs(); }
+  async function refreshConvs() { try { state.convs = (await api.listSessions()) || []; } catch (e) { console.warn("agent-ui", e); } renderConvs(); }
   // 单条会话（带悬停 ⋯ 菜单 / 内联重命名）；snippetHtml 用于搜索结果。
   function convItemEl(m, snippetHtml) {
     const row = document.createElement("div");
@@ -1561,14 +1612,19 @@
     const activeInProfiles = profs.some((p) => p.baseUrl === state.baseUrl);
     // 当前活跃连接是 API（非本地）且还没存成档案 → 提供一键「存当前连接作审查」
     const canQuickSave = !curIsLocal && !activeInProfiles;
+    // 「质量优先」总开关：蓝图 + 精修 + 接手 三个强模型把关同时开着才算「优先」
+    const qualityOn = (mm.autoPlan !== false) && !!mm.apiPolishUi && (mm.autoEscalate !== false);
+    const reviewerSet = !!mm.reviewerProfile;
     const opts = '<option value="">— 选一个 API 连接作审查 —</option>' + profs.map((p) => '<option value="' + p.id + '"' + (p.id === mm.reviewerProfile ? " selected" : "") + '>' + escapeHtml(p.name) + (p.model ? "（" + escapeHtml(p.model.replace(/^.*\//, "")) + "）" : "（未指定模型）") + (p.hasKey ? " 🔑" : "") + "</option>").join("");
     box.innerHTML =
       '<div class="mode-seg" id="mmSeg"><button data-m="single" class="' + (!auto ? "on" : "") + '"><div class="mm-t">单选模型</div><div class="mm-d">只用当前这一个模型，简单直接</div></button>' +
       '<button data-m="auto" class="' + (auto ? "on" : "") + '"><div class="mm-t">自动（本地写 · API 审）</div><div class="mm-d">本地优先干活省 token；本地陷入循环/卡死时 API 自动接手，做完自动切回本地；改完代码由 API 审查把关、本地修</div></button></div>' +
       (auto ? '<div class="rows" style="margin-top:10px">' +
+        // ✨ 质量优先总开关：一键把「强模型全程把关」该开的都开上，小白只管开这个
+        '<div class="row" style="border:1px solid var(--link);border-radius:12px;padding:12px"><div class="rmain"><div class="rt">✨ 质量优先 —— 强模型全程把关<span style="color:var(--muted)">（小白推荐）</span></div><div class="rd">一键开启：让关键把关模型全程<b>定蓝图 → 审查 → 接手 → 精修界面</b>，本地模型扛量。成品质量最稳（会费一些 API 额度）。不想操心就开它，下面几项会自动配好。' + (reviewerSet ? "" : '<b style="color:var(--amber)">（需先在下面选好「关键把关模型」才生效）</b>') + '</div></div><div class="toggle ' + (qualityOn ? "on" : "") + '" id="mmQuality"></div></div>' +
         // 主力模型（worker = 当前活跃连接）：明确告诉用户是谁在写代码，并在不是本地时提醒
         '<div class="row"><div class="rmain"><div class="rt">主力模型（写代码）· ' + escapeHtml(curModel || "未知") + '</div><div class="rd">' + (curIsLocal ? "当前是本地模型，扛量省 token —— 正确姿势 👍" : "⚠ 当前主力是 API 模型（不省 token）。想省 token 应把主力切回本地：上面点「本地 oMLX」预设 → 保存并测试。") + '</div></div></div>' +
-        '<div class="row"><div class="rmain"><div class="rt">审查 / 接手模型（找问题）</div><div class="rd">用哪个 API 连接审查代码。审查这环模型越强越值（只读 diff、token 少却定质量下限）——建议用 reasoner 档或 Claude，别用 flash。</div></div><select class="mm-select" id="mmReviewer">' + opts + '</select></div>' +
+        '<div class="row"><div class="rmain"><div class="rt">关键把关模型（定蓝图·审查·接手·精修都用它）</div><div class="rd">整个自动模式里，所有「动脑子」的环节都用这个 API 连接——它越强，成品下限越高。<b>追求质量就设成你最强的模型（如 Claude）</b>；想省钱用 DeepSeek reasoner 档也行，别用 flash。本地模型只负责扛量写代码。</div></div><select class="mm-select" id="mmReviewer">' + opts + '</select></div>' +
         '<div class="row"><div class="rmain"><div class="rt">测试审查模型连接</div><div class="rd" id="mmTestOut" style="white-space:pre-line">点右边按钮，当场发个真实请求，看 API 到底接没接上、失败原因是什么。</div></div><button class="pill-mini" id="mmTest">测试连接</button></div>' +
         '<div class="row"><div class="rmain"><div class="rt">API 先定项目蓝图（本地照做）</div><div class="rd">每个项目开头，让 API 模型定一份「架构 + 设计系统（配色/间距/组件/精致细节）」蓝图并存盘，本地全程严格遵循——决定成品是「能跑」还是「高级」。<b>每项目只定一次</b>，几乎不费额度、也不易触发限流。</div></div><div class="toggle ' + (mm.autoPlan !== false ? "on" : "") + '" id="mmPlan"></div></div>' +
         '<div class="row"><div class="rmain"><div class="rt">门面 UI 由 API 亲自精修 <span style="color:var(--amber)">· 费 token</span></div><div class="rd">改了界面后，让强模型按蓝图把 UI 提升到「高级、精致」水准（登录页/首页等门面页最值）。这一步花点 API 额度，但直接决定观感档次——追求成品质量建议开。</div></div><div class="toggle ' + (mm.apiPolishUi ? "on" : "") + '" id="mmPolish"></div></div>' +
@@ -1580,6 +1636,12 @@
       : "");
     box.querySelectorAll("#mmSeg button").forEach((b) => b.addEventListener("click", async () => { await api.setModelMode({ mode: b.dataset.m }); state.modelMode = b.dataset.m; state.settings.modelMode = b.dataset.m; renderModelMode(box, profs); paintComposerMeta(); }));
     const rev = el("#mmReviewer", box); if (rev) rev.addEventListener("change", () => api.setModelMode({ reviewerProfile: rev.value }));
+    const mq = el("#mmQuality", box);
+    if (mq) mq.addEventListener("click", async () => {
+      const turnOn = !mq.classList.contains("on"); // 一键把「蓝图/精修/接手」三个强模型把关同时开或关
+      await api.setModelMode({ autoPlan: turnOn, apiPolishUi: turnOn, autoEscalate: turnOn });
+      renderModelMode(box, profs);
+    });
     const mt = el("#mmTest", box), mto = el("#mmTestOut", box);
     if (mt && mto) mt.addEventListener("click", async () => {
       mt.disabled = true; const old = mt.textContent; mt.textContent = "测试中…";
@@ -2629,17 +2691,10 @@
       state.goal = info.goal || "";
       { const am = document.getElementById("acctModel"); if (am) am.textContent = state.model; }
       updateHero(); renderProjects(); paintComposerMeta(); renderTopbar();
+      refreshConvs(); // 会话列表立刻加载，不被后面的 worktree/model/mcp 等慢调用（可能挂起）拖住
       try { state.worktrees = (await (api.listWorktrees ? api.listWorktrees() : [])) || []; } catch (e2) { console.warn("agent-ui", e2); }
-      // 全自动开发：上次没跑完就退出了 → 恢复为暂停态，点「继续」接着跑（换了项目则作废）。
-      try {
-        const saved = JSON.parse(localStorage.getItem("autodev") || "null");
-        if (saved && saved.cwd === state.cwd && typeof saved.stage === "number") {
-          state.autodev = Object.assign(saved, { paused: true });
-          adBar(); addNotice("检测到未完成的全自动开发（" + saved.name + "），已暂停待命。点横幅上的「继续」接着跑。");
-        } else if (saved && saved.cwd === state.cwd) localStorage.removeItem("autodev");
-        // 不再因「当前打开的是别的项目」就删掉存档（那会误删进度）；换项目时由 adDetectResumable 从计划文件恢复。
-      } catch (e2) { console.warn("agent-ui", e2); }
-      // 内存/存档都没挂上，但当前项目的 docs/开发计划.md 还有没跑完的项 → 从文件恢复出「继续」横幅。
+      // 全自动开发：上次没跑完就退出了 → 恢复为暂停态，点「继续」接着跑。统一交给 adDetectResumable：
+      // 早期阶段（需求书/骨架/计划）靠 localStorage 存档恢复；逐项实现阶段靠 docs/开发计划.md 未勾选项判断（全勾完不提示）。
       if (!state.autodev) { try { await adDetectResumable(); } catch (e2) { console.warn("agent-ui", e2); } }
       const mm = await api.listModels(); state.models = mm.models || []; if (mm.current) state.model = mm.current; paintComposerMeta();
       state.skills = (await api.listSkills()) || [];

@@ -34,3 +34,10 @@ export async function appendMemory(note: string, file?: string): Promise<void> {
   const date = new Date().toISOString().slice(0, 10);
   await fs.appendFile(target, `- (${date}) ${line}\n`, "utf-8");
 }
+
+/** 整体重写记忆文件（用于归并整理：去重、删噪音后回写）。可传入自定义文件路径。 */
+export async function writeMemory(content: string, file?: string): Promise<void> {
+  const target = file || memoryFile();
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, content.trim() + "\n", "utf-8");
+}

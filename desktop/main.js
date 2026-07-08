@@ -660,7 +660,7 @@ async function buildSession(cwd) {
   const subAgents = agentDefs.map((d) => ({ name: d.name, description: d.description }));
   const hooks = await c.hooks.loadHooks(cwd); // 工具执行前后自动运行命令
   const perms = await c.permissions.loadPermissions(cwd); // 细粒度 allow/deny 规则
-  const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, goal: store.goals[cwd] || "", userSystemPrompt: composeUserPrompt(), subAgents, hooks, checkPermission: (t, a) => perms.check(t, a), maxLoops: store.settings.maxLoops || 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: ctxWin, verifyLoop: store.settings.verifyLoop !== false, mutatingTools: CONTROL_TOOLS, autoMemory: c.autoMemory.createAutoMemory(llm, true, () => memoryFileFor(cwd)) });
+  const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, goal: store.goals[cwd] || "", userSystemPrompt: composeUserPrompt(), subAgents, hooks, checkPermission: (t, a) => perms.check(t, a), maxLoops: store.settings.maxLoops || 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: ctxWin, verifyLoop: store.settings.verifyLoop !== false, mutatingTools: CONTROL_TOOLS, autoMemory: c.autoMemory.createAutoMemory(llm, true, () => memoryFileFor(cwd), strongLLMForMemory) });
   agent.setConfirm(decideApproval);
   const planner = c.runtime.makePlanner(llm, cwd, pc, memory);
   currentSessionId = c.session.newSessionId();
@@ -1413,6 +1413,10 @@ async function buildProfileLLM(profileId) {
   // 名字带上具体模型（如 deepseek·deepseek-v4-pro），审查/接手的每条提示都能看清用的是哪个模型。
   return { llm: new c.llm.LLM(cfg), model: cfg.model, name: prof.name + "·" + String(cfg.model || "").replace(/^.*\//, "") };
 }
+// 供自动记忆「归并整理」用的强模型（关键把关模型）。没配就返回 null → 不整理，绝不让本地弱模型乱动记忆。
+async function strongLLMForMemory() {
+  try { const r = await buildProfileLLM(store.settings.reviewerProfile); return (r && r.llm) || null; } catch (e) { logErr("strongLLMForMemory", e); return null; }
+}
 // 用某个连接档案构建一个完整、隔离的会话（API 接手修复用）；用完即弃，不动全局 sess。
 async function buildEphemeralSession(profileId, cwd) {
   const prof = (store.connProfiles || []).find((p) => p.id === profileId);
@@ -1437,7 +1441,8 @@ async function buildEphemeralSession(profileId, cwd) {
   if (store.githubTokenEnc) { for (const t of githubWriteToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } }
   const subAgents = agentDefs.map((d) => ({ name: d.name, description: d.description }));
   const perms = await c.permissions.loadPermissions(cwd);
-  const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, userSystemPrompt: composeUserPrompt(), subAgents, checkPermission: (t, a) => perms.check(t, a), maxLoops: store.settings.maxLoops || 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: ctxWin, verifyLoop: true, mutatingTools: CONTROL_TOOLS });
+  // loopGuard:false —— 卡死/打转/空转检测只用来逮「弱的本地模型」好让强模型接手；接手的强模型是最后一道防线，不再套这套限制（它「重复」多半是在正经迭代，且卡了没人接手），只留 maxLoops 兜底。
+  const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, userSystemPrompt: composeUserPrompt(), subAgents, checkPermission: (t, a) => perms.check(t, a), maxLoops: store.settings.maxLoops || 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: ctxWin, verifyLoop: true, mutatingTools: CONTROL_TOOLS, loopGuard: false });
   agent.setConfirm(decideApproval);
   return { agent, ctx, config };
 }
@@ -1473,18 +1478,33 @@ function workingDiff(cwd) {
     });
   });
 }
+// 「本轮改动」diff：未提交（工作区+暂存）+ 运行期间已提交的部分（sinceRef..HEAD）。
+// 关键：自动开发每做完一项就 git commit，只看未提交 diff 会拿到空白 → 审查/精修等于没接入。带上 sinceRef 才能看到真实改动。
+function runDiff(cwd, sinceRef) {
+  return new Promise((resolve) => {
+    Promise.resolve(workingDiff(cwd)).then((uncommitted) => {
+      if (!sinceRef) { resolve(uncommitted); return; }
+      require("child_process").execFile("git", ["-C", cwd, "diff", "--no-color", sinceRef + "..HEAD"], { timeout: 8000, maxBuffer: 4 * 1024 * 1024 }, (e, committed) => {
+        let d = [String(committed || ""), String(uncommitted || "")].filter((x) => x.trim()).join("\n").trim();
+        resolve(d.length > 12000 ? d.slice(0, 12000) + "\n…(diff 过长已截断)" : d);
+      });
+    });
+  });
+}
 const REVIEW_SYSTEM = [
   "你是资深代码审查员 + 产品设计把关人。下面给你「用户原始需求」、可选的「项目蓝图（设计规范）」和本次改动的 git diff。",
-  "从两个维度找「必须修」的问题：",
+  "从三个维度找「必须修」的问题：",
   "A. 正确性：bug、逻辑错误、遗漏的需求、明显的安全/边界隐患。",
   "B. 品质（尤其是 UI/前端改动）：是否偏离项目蓝图的设计规范；是否明显粗糙、平庸、偷工减料（如无间距层次、无 hover/focus/loading/空状态、不响应式、配色随意、直接堆默认样式）。做出来要“高级、精致”，不是“能跑就行”。",
-  "拿捏分寸：只列真正影响正确性或明显拉低成品档次的问题，不要吹毛求疵、不纠结无关紧要的个人偏好。",
-  "如果改动正确、且品质达标，只回复一个词：PASS。",
-  "否则用简短中文编号列表列出「必须修」的问题，每条一句话、指明位置，标注属于 A 正确性 还是 B 品质。不要客套、不要给完整代码。",
+  "C. 简洁（删繁就简）：有没有过度设计、多余的抽象/依赖/配置、复制粘贴的重复代码、没用到的代码或文件、为不存在的需求提前造的轮子？能删就删——臃肿、过度工程也算「必须修」，用最少的代码达成目标。",
+  "拿捏分寸：只列真正影响正确性、明显拉低成品档次、或明显冗余的问题，不要吹毛求疵、不纠结无关紧要的个人偏好。",
+  "如果改动正确、品质达标、且没有明显冗余，只回复一个词：PASS。",
+  "否则用简短中文编号列表列出「必须修」的问题，每条一句话、指明位置，标注属于 A 正确性 / B 品质 / C 简洁。不要客套、不要给完整代码。",
 ].join("\n");
 // API 定「项目蓝图」（架构 + 设计系统）：强模型定方向和审美标准，本地全程照做。每个项目只定一次并存盘复用（省调用、防限流、保证一致）。
 const BLUEPRINT_SYSTEM = [
   "你是资深技术负责人 + 产品设计师。下面是这个项目的开发任务和现状。请输出一份【项目蓝图】，作为整个项目的最高准则，供另一个（能力较弱的）模型全程照着写代码。",
+  "【先质疑、再简化（最重要）】动手定架构前，先质疑需求本身：哪些是真正必要的、哪些是想当然堆上去的？能砍就砍、能合并就合并，用尽量少的模块/依赖/代码达成目标——宁可少做也别过度设计。把删剩下的、真正必要的东西，才写进下面的架构。",
   "必须包含两大块：",
   "【一、技术架构】1) 技术/框架选型（已有项目则沿用）；2) 目录与模块划分、各自职责；3) 关键实现要点与常见坑（如 .ts 里不能写 JSX 要用 .tsx、状态管理、鉴权流程等）；4) 每步如何验证。",
   "【二、设计系统（决定成品档次，务必具体）】5) 视觉风格定位（一句话，如“现代科技感、留白克制、参考 Linear/Vercel”）；6) 配色（主色/背景/文字的具体色值或方向）；7) 字体与字号层级；8) 间距/圆角/阴影规范；9) 组件风格（按钮/输入框/卡片的统一样式）；10) 必做的精致细节（hover/focus/loading/空状态/响应式/过渡动画）。",
@@ -1650,7 +1670,7 @@ async function runScheduledTask(task) {
     const ctx = c.runtime.buildToolContext(llm, cwd, pc);
     const registry = new c.registry.ToolRegistry(ctx);
     // 无人值守：自动放行（用户创建定时任务时已知悉）。
-    const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, goal: store.goals[cwd] || "", autoApprove: true, maxLoops: 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: await effectiveContextWindow(config), autoMemory: c.autoMemory.createAutoMemory(llm, true, () => memoryFileFor(cwd)) });
+    const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, goal: store.goals[cwd] || "", autoApprove: true, maxLoops: 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: await effectiveContextWindow(config), autoMemory: c.autoMemory.createAutoMemory(llm, true, () => memoryFileFor(cwd), strongLLMForMemory) });
     let finalText = "", sawDelta = false;
     for await (const ev of agent.run(task.prompt, new AbortController().signal)) {
       if (ev.type === "text_delta") { sawDelta = true; finalText += ev.text; }
@@ -1721,7 +1741,7 @@ ipcMain.on("run", async (e, payload) => {
   if (prompt.trim() === "") return;
   const wantConv = payload && payload.convId ? String(payload.convId) : "";
   if (runs.has(wantConv || currentSessionId)) return; // 同一对话同时只跑一个（界面侧会排队）；不同对话可并行
-  let runSess = null, runConvId = null;
+  let runSess = null, runConvId = null, strongEph = null;
   const abort = new AbortController();
   try {
     const c = await loadCore();
@@ -1746,12 +1766,40 @@ ipcMain.on("run", async (e, payload) => {
         }
       } catch (e2) { logErr("main", e2); }
     }
+    // 强模型阶段（架构师/PM/拆计划/验收 —— 界面用 engine:"strong" 指定）：本次运行改用强模型会话（满工具、无卡死限制、承接当前对话历史）。
+    // 强模型负责「想清楚」，本地模型负责「干活」。
+    if (payload && payload.engine === "strong" && store.settings.reviewerProfile && mode !== "plan") {
+      try {
+        strongEph = await buildEphemeralSession(store.settings.reviewerProfile, currentCwd);
+        if (strongEph) {
+          try { strongEph.agent.importHistory(s.agent.exportHistory()); } catch (e2) { logErr("main", e2); }
+          s = { agent: strongEph.agent, ctx: strongEph.ctx, config: strongEph.config, checkpoints: [], planner: null };
+        }
+      } catch (e2) { logErr("strong", e2); strongEph = null; }
+    }
     runSess = s; runConvId = currentSessionId;
     // 锁定本次运行的工作目录：全程用它，不受用户切别的项目改动全局 currentCwd 的影响（否则会污染到别的项目）。
     const runCwd = (s.ctx && s.ctx.cwd) || currentCwd;
+    // 记录运行开始时的 git 版本 → 收尾时用 runDiff 拿「本轮全部改动」（含运行中已 commit 的部分），审查/精修才不会看到空白。
+    let startRef = "";
+    try { startRef = require("child_process").execFileSync("git", ["-C", runCwd, "rev-parse", "HEAD"], { timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).toString().trim(); } catch (e) { startRef = ""; }
     runs.set(runConvId, { sess: s, abort });
     // 告诉界面这次运行属于哪个对话（切走时事件不串台、侧栏能标运行中）。
     e.sender.send("event", { type: "run_started", convId: runConvId });
+    // 强模型接管本阶段 → 明确告诉界面（谁在干、engine=api），并用一条通知让用户看得见「这步是强模型在想清楚」。
+    if (strongEph) {
+      const sm = (strongEph.config && strongEph.config.model || "强模型").replace(/^.*\//, "");
+      e.sender.send("event", { type: "engine", who: "api", label: sm, phase: "架构/规划", convId: runConvId });
+      e.sender.send("event", { type: "notice", text: "🧠 本阶段由强模型（" + sm + "）接管——负责「想清楚」（架构/需求/拆计划/验收）。", convId: runConvId });
+    }
+    // 运行一开始就把会话写盘（带上用户这条消息），让它立刻出现在侧栏——否则新项目/新对话在跑完之前一直显示「暂无对话」。
+    if (mode !== "plan") {
+      try {
+        const hist0 = s.agent.exportHistory();
+        const seed = hist0.length ? hist0 : [{ role: "user", parts: [{ text: String(prompt || "").slice(0, 800) }] }];
+        await c.session.saveSession(runCwd, runConvId, seed);
+      } catch (e2) { logErr("main", e2); }
+    }
     // 审批请求带上对话 ID，界面能标出是哪个对话在求确认。
     s.agent.setConfirm((req) => decideApproval(Object.assign({ convId: runConvId }, req)));
     const runner = mode === "plan" ? s.planner : s.agent;
@@ -1777,7 +1825,7 @@ ipcMain.on("run", async (e, payload) => {
     const localLabel = String((s.config && s.config.model) || "").replace(/^.*\//, "");
     const engineEv = (side, label, phase) => emit({ type: "engine", who: side, label, phase });
     // 自动模式「API 定蓝图 → 本地照做」：强模型定架构+设计系统（每项目只定一次、存盘复用，省调用防限流），本地全程遵循。
-    if (mode !== "plan" && store.settings.modelMode === "auto" && store.settings.reviewerProfile && store.settings.autoPlan !== false && !abort.signal.aborted) {
+    if (mode !== "plan" && store.settings.modelMode === "auto" && store.settings.reviewerProfile && store.settings.autoPlan !== false && !abort.signal.aborted && !strongEph) {
       let blueprint = readBlueprint(runCwd); // 已有蓝图 → 直接复用，不再调 API
       if (!blueprint) {
         const planner = await buildProfileLLM(store.settings.reviewerProfile);
@@ -1813,7 +1861,7 @@ ipcMain.on("run", async (e, payload) => {
     // 两条路径都用完即弃的隔离会话，主会话始终是本地模型 → 接手结束自动「切回本地」。
     // （emit / localLabel / engineEv 已在本轮开头声明，供定方案与接手共用）
     const changed = ((s.ctx && s.ctx.tracker) ? s.ctx.tracker.size : 0) > trackerBefore;
-    const autoOn = mode !== "plan" && store.settings.modelMode === "auto" && store.settings.reviewerProfile && !abort.signal.aborted;
+    const autoOn = mode !== "plan" && store.settings.modelMode === "auto" && store.settings.reviewerProfile && !abort.signal.aborted && !strongEph; // 强模型阶段本身就是强模型，跳过「本地写→API审/接手/精修」那套收尾
     const localFailed = finishEv && (finishEv.reason === "stuck" || finishEv.reason === "max_loops");
     if (autoOn && localFailed && store.settings.autoEscalate !== false) {
       const reviewer = await buildProfileLLM(store.settings.reviewerProfile);
@@ -1825,7 +1873,7 @@ ipcMain.on("run", async (e, payload) => {
         : "陷入循环（反复执行相同操作）";
       emit({ type: "notice", text: "⚡ 本地模型" + why + "，" + who + " 接手完成任务…" });
       try {
-        const diff = await workingDiff(runCwd);
+        const diff = await runDiff(runCwd, startRef);
         // 打转往往是根本方向错了（如文件类型/配置/依赖问题），提示 API 换思路、别沿用本地的微调路线。
         const hint = sr === "thrash" ? "\n\n注意：本地模型一直在同一处反复小改却修不对，很可能根本方向就错了（例如文件类型/扩展名、配置、依赖或整体思路问题）。请先判断真正的根因，别沿着它的微调路线继续，必要时推翻重来。" : "";
         const task = "本地模型处理下面的任务时" + why + "，没能完成。请你接手，独立完成这个任务并实际验证。" + hint + "\n\n【原始需求】\n" + prompt + (diff ? "\n\n【本地模型已做的部分改动 diff（可能有错，请甄别，必要时推翻重来）】\n" + diff : "");
@@ -1849,7 +1897,7 @@ ipcMain.on("run", async (e, payload) => {
         for (let cyc = 1; cyc <= maxCycles && !abort.signal.aborted; cyc++) {
           emit({ type: "notice", text: "🔍 " + reviewer.name + " 审查中…（第 " + cyc + " 轮）" });
           engineEv("api", reviewer.name, "审查");
-          const diff = await workingDiff(runCwd);
+          const diff = await runDiff(runCwd, startRef);
           const rev = await runReview(reviewer, prompt, diff, readBlueprint(runCwd));
           engineEv("local", localLabel, "工作");
           lastReview = rev.text;
@@ -1869,7 +1917,7 @@ ipcMain.on("run", async (e, payload) => {
         if (!passed && !abort.signal.aborted && store.settings.autoEscalate) {
           emit({ type: "notice", text: "⚡ 本地未通过审查，" + reviewer.name + " 接手修复…" });
           try {
-            const diff = await workingDiff(runCwd);
+            const diff = await runDiff(runCwd, startRef);
             const task = "以下是一个未通过审查的改动。请你直接修复列出的问题并确保正确。\n\n【原始需求】\n" + prompt + "\n\n【当前改动 diff】\n" + diff + "\n\n【审查发现的问题】\n" + lastReview;
             engineEv("api", reviewer.name, "接手");
             const r2 = await apiTakeover(store.settings.reviewerProfile, runCwd, task, abort.signal, emit);
@@ -1883,8 +1931,9 @@ ipcMain.on("run", async (e, payload) => {
 
     // ④ 门面 UI 由 API 精修（可选、费 token）：本轮改动了 UI 文件时，让强模型按蓝图把界面提升到「高级、精致」。
     if (autoOn && store.settings.apiPolishUi && !abort.signal.aborted) {
-      const diff = await workingDiff(runCwd);
-      const touchedUi = /\n[+-].*|\bb\/.*\.(tsx|jsx|vue|svelte|css|scss|less|html)\b/.test(diff) || /\.(tsx|jsx|vue|svelte|css|scss|less|html)\b/.test(diff);
+      const diff = await runDiff(runCwd, startRef);
+      // 只在本轮真的改了界面文件时才精修（看 diff 的文件头，不是随便有改动就精修——省 token、也符合「改了界面后」的本意）。
+      const touchedUi = /^diff --git .*\.(tsx|jsx|vue|svelte|css|scss|less|html|astro)\b/m.test(diff) || /^\+\+\+ b\/.*\.(tsx|jsx|vue|svelte|css|scss|less|html|astro)\b/m.test(diff);
       if (touchedUi && diff.trim()) {
         const reviewer2 = await buildProfileLLM(store.settings.reviewerProfile);
         const who2 = (reviewer2 && reviewer2.name) || "API 模型";
@@ -1904,11 +1953,15 @@ ipcMain.on("run", async (e, payload) => {
       const c = await loadCore();
       // 存到运行时捕获的对话 ID（期间用户可能已切到别的对话）。
       await c.session.saveSession(runCwd, runConvId, s.agent.exportHistory());
+      // 强模型阶段用的是独立会话：把它这轮的完整历史同步回主（本地）会话，保证下一阶段（本地）能接着看到、对话记录不被覆盖。
+      if (strongEph && sess && sess.agent && sess !== s) { try { sess.agent.importHistory(s.agent.exportHistory()); } catch (e2) { logErr("strong-sync", e2); } }
     }
   } catch (err) {
     e.sender.send("event", { type: "finish", reason: "error", loops: 0, error: String((err && err.message) || err), convId: runConvId });
   } finally {
     runs.delete(runConvId);
+    // 强模型阶段用的临时会话：跑完清掉它的 shell / 后台进程（它不进 detachedSessions，需单独收）。
+    if (strongEph && strongEph.ctx) { try { strongEph.ctx.shell && strongEph.ctx.shell.kill(); strongEph.ctx.background && strongEph.ctx.background.stopAll(); } catch (e4) { logErr("main", e4); } }
     // 运行期间被切走（会话已退休）且没有别的运行还在用它 → 清理持久 shell / 后台进程。
     if (runSess && detachedSessions.includes(runSess) && !sessInUse(runSess)) {
       disposeSession(runSess);
