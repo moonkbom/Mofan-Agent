@@ -96,6 +96,16 @@ export async function deleteSession(cwd: string, id: string): Promise<boolean> {
   }
 }
 
+/** 删除一个项目的全部会话（整个项目目录），供删除项目时联动清理。 */
+export async function deleteProjectSessions(cwd: string): Promise<boolean> {
+  try {
+    await fs.rm(projectDir(cwd), { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** 读取指定会话；不存在返回 null。 */
 export async function loadSession(cwd: string, id: string): Promise<SavedSession | null> {
   try {

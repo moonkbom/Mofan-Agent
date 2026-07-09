@@ -8,6 +8,20 @@ import { PlanStore } from "./plan.js";
 import { findAgentDef, resolveTools, type AgentDef } from "./agents.js";
 import type { LLM } from "./llm.js";
 import type { ToolContext } from "./tools/types.js";
+import type { AuditLogger } from "./audit.js";
+
+/** delegate 调度器的可选配置：复用主 Agent 的窗口与审计配置。 */
+export interface DelegateOptions {
+  contextWindow?: number;
+  contextBudget?: number;
+  /** 获取父 Agent 上下文（goal + 最近对话摘要），注入到子 Agent 任务前让它知道父任务背景。 */
+  getParentContext?: () => { goal?: string; recentSummary?: string };
+  /**
+   * 审计日志器：注入到子 Agent，让子 Agent 调用工具也留痕。
+   * 之前完全不传，子 Agent 执行 writeFile/executeCommand 等敏感操作无审计记录，是合规漏洞。
+   */
+  auditLogger?: AuditLogger;
+}
 
 /** 构造 delegate 调度器：按名字选子 Agent 类型（无名字则用只读调研子 Agent）。 */
 export function makeDelegate(
@@ -17,25 +31,48 @@ export function makeDelegate(
   projectConfig?: string,
   memory?: string,
   checkPermission?: (tool: string, args: Record<string, unknown>) => PermissionDecision,
-  opts?: { contextWindow?: number; contextBudget?: number },
+  opts?: DelegateOptions,
 ): (task: string, agentName?: string) => Promise<string> {
   return async (task, agentName) => {
     const def = agentName ? findAgentDef(agentDefs, agentName) : undefined;
     const tools = def ? resolveTools(def.tools) : readOnlyTools;
+
+    // 获取父上下文：goal + 最近若干轮对话摘要。
+    // 之前完全不传，子 Agent 看不到父任务任何背景，task 必须写得完全自洽才行，实际很难做到。
+    const parentCtx = opts?.getParentContext?.();
+    let fullTask = task;
+    let goal: string | undefined;
+    if (parentCtx) {
+      const prefix: string[] = [];
+      if (parentCtx.recentSummary) {
+        prefix.push(`【父任务最近上下文】\n${parentCtx.recentSummary}`);
+      }
+      if (parentCtx.goal) {
+        goal = parentCtx.goal;
+        prefix.push(`【长期目标】${parentCtx.goal}`);
+      }
+      if (prefix.length > 0) {
+        fullTask = `${prefix.join("\n\n")}\n\n---\n\n【子任务】\n${task}`;
+      }
+    }
+
     const sub = new Agent(llm, new ToolRegistry({ cwd }, tools), {
       cwd,
       autoApprove: true,
       maxLoops: 20,
       projectConfig,
       memory,
+      goal, // 传递长期目标，让子 Agent 的系统提示词与压缩摘要都带着目标走
       userSystemPrompt: def?.prompt,
       checkPermission, // 可写子 Agent 仍受 deny 规则保护
       // 子 Agent 独立上下文：用主模型真实窗口做 token 级压缩（不传则退回 24k 字符兜底，长任务会过早截断）。
       contextWindow: opts?.contextWindow,
       contextBudget: opts?.contextBudget,
+      // 合规：子 Agent 调用工具也需留痕，复用主 Agent 的审计日志器（写入同一份 audit.log）。
+      auditLogger: opts?.auditLogger,
     });
     let out = "";
-    for await (const ev of sub.run(task)) {
+    for await (const ev of sub.run(fullTask)) {
       if (ev.type === "text") out = ev.text;
     }
     return out || "（子 Agent 未返回结果）";
@@ -70,7 +107,7 @@ export function buildToolContext(
   cwd: string,
   projectConfig?: string,
   agentDefs: AgentDef[] = [],
-  delegateOpts?: { contextWindow?: number; contextBudget?: number },
+  delegateOpts?: DelegateOptions,
 ): ToolContext {
   const ctx: ToolContext = { cwd, tracker: new ChangeTracker(), plan: new PlanStore() };
   ctx.delegate = makeDelegate(llm, cwd, agentDefs, projectConfig, undefined, undefined, delegateOpts);

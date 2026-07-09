@@ -163,7 +163,7 @@ export class Agent {
   // 跨轮历史保存完整的 Content（含 functionCall/functionResponse），压缩时可能整体替换，故非 readonly。
   private history: Content[] = [];
   // 历史字符数增量缓存：避免每次压缩检查都全量 JSON.stringify（O(n)→O(1)）。
-  // 每次 push 历史时累加，清空/导入/压缩时重置，保证 historyCharSize() 始终是 O(1)。
+  // 每次 push 历史时累加，清空/导入/压缩时重置，保证压缩检查始终是 O(1)。
   private historyChars: number = 0;
   private readonly maxLoops: number;
   private readonly autoApprove: boolean;
@@ -172,6 +172,7 @@ export class Agent {
   private projectConfig: string;
   private goal: string;
   private userSystemPrompt: string;
+  private blueprint: string;
   private readonly contextBudget_: number;
   private readonly contextWindow_: number; // 模型上下文窗口（token），0 = 未知（退回字符估算）
   private readonly keepRecent_: number; // 压缩时保留的最近条数
@@ -196,6 +197,7 @@ export class Agent {
     this.projectConfig = options.projectConfig ?? "";
     this.goal = options.goal ?? "";
     this.userSystemPrompt = options.userSystemPrompt ?? "";
+    this.blueprint = (options as AgentOptions & { blueprint?: string }).blueprint ?? "";
     this.contextBudget_ =
       typeof options.contextBudget === "number" && options.contextBudget > 0
         ? options.contextBudget
@@ -238,10 +240,41 @@ export class Agent {
   setProjectConfig(content: string): void {
     this.projectConfig = content.trim();
   }
+  setBlueprint(text: string): void {
+    this.blueprint = text.trim();
+  }
 
   /** 注入执行前确认回调（REPL/CLI 提供交互实现）。 */
   setConfirm(fn: ConfirmFn): void {
     this.confirm = fn;
+  }
+
+  /**
+   * 获取供子 Agent 使用的父上下文：当前长期目标 + 最近若干轮对话摘要。
+   * delegate 调用时注入到子 Agent 任务前，让子 Agent 知道父任务背景（之前完全不传，子 Agent 两眼一抹黑）。
+   * 只取最近 6 条 history（约 3 轮 user+model），每条截断到 500 字符，避免把整个历史灌进子 Agent 反而爆其上下文。
+   */
+  getDelegateContext(): { goal: string; recentSummary: string } {
+    const recent = this.history.slice(-6);
+    const lines: string[] = [];
+    for (const c of recent) {
+      const role = c.role === "user" ? "用户" : "AI";
+      for (const p of c.parts ?? []) {
+        if (typeof p.text === "string" && p.text.length > 0) {
+          const text = p.text.length > 500 ? `${p.text.slice(0, 500)}…` : p.text;
+          lines.push(`[${role}] ${text}`);
+        } else if (p.functionCall) {
+          const fc = p.functionCall;
+          const args = JSON.stringify(fc.args ?? {}).slice(0, 120);
+          lines.push(`[AI 调用工具] ${fc.name}(${args})`);
+        } else if (p.functionResponse) {
+          const fr = p.functionResponse;
+          const out = typeof fr.response?.output === "string" ? fr.response.output.slice(0, 120) : "";
+          lines.push(`[工具结果] ${fr.name}: ${out}`);
+        }
+      }
+    }
+    return { goal: this.goal, recentSummary: lines.join("\n") };
   }
 
   /** 已注册工具名，供 REPL 的 /tools 等动态展示。 */
@@ -289,6 +322,9 @@ export class Agent {
     }
     if (this.projectConfig) {
       lines.push("", "# 本项目的说明与约定（AGENTS.md，请优先遵循）：", this.projectConfig);
+    }
+    if (this.blueprint) {
+      lines.push("", "# 项目蓝图（架构 + 设计系统，是本项目最高准则，请严格遵循）：", this.blueprint);
     }
     if (this.memory) {
       lines.push("", "# 关于用户的长期记忆（请在本次任务中遵循）：", this.memory);
@@ -368,6 +404,8 @@ export class Agent {
     };
     contents.push(userMsg);
     currentChars += Agent.contentChars(userMsg);
+    // 用户消息立即落库：即使模型还没回复就被中断，用户消息也不会丢失。
+    this.commitHistory(contents, currentChars);
 
     let loop = 0;
     let finalText = "";
@@ -431,6 +469,15 @@ export class Agent {
           if (fr) finishReason = String(fr);
         }
       } catch (err) {
+        // 用户主动中断（abort）会让 fetch 抛 AbortError，统一走 aborted 路径，避免误报为出错。
+        if (signal?.aborted) {
+          finalText = "（已中断本次任务。）";
+          yield { type: "notice", text: finalText };
+          currentChars = this.appendNoticeAndCommit(contents, currentChars, finalText);
+          yield { type: "finish", reason: "aborted", loops: loop };
+          this.triggerAutoMemory(contents, loop);
+          break;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         yield { type: "finish", reason: "error", loops: loop, error: msg };
         // 错误时保留已完成回合：若 contents 以 user 结尾（本轮已有工具结果或用户输入），
@@ -493,12 +540,27 @@ export class Agent {
           responseParts = result.value;
           break;
         }
+        // tool_result 事件发出前先提交历史（含本轮 modelMsg / functionCall），
+        // 让外部 exportHistory() 能拿到最新进度（用户切走再切回来看得到）。
+        if (result.value.type === "tool_result") {
+          this.commitHistory(contents, currentChars);
+        }
         yield result.value;
       }
       // 工具结果以 user 角色回传（内部中立格式，llm.ts 转为 OpenAI tool 消息）。
       const toolMsg: Content = { role: "user", parts: responseParts };
       contents.push(toolMsg);
       currentChars += Agent.contentChars(toolMsg);
+      // 每轮工具调用完成后提交历史（含完整 functionResponse），让下一轮 loop 事件时的增量保存拿到完整进度。
+      this.commitHistory(contents, currentChars);
+
+      // 循环内压缩检查：工具结果追加后，若 contents 超预算就就地压缩，避免单次 run() 内多轮工具调用导致历史无限增长超窗。
+      // 之前只在 run() 起点检查一次，长任务（如多文件重构、反复改-测-改）会在中途超窗失败。
+      const loopCr = await this.compactContentsIfNeeded(contents, currentChars, signal);
+      if (loopCr.compacted) {
+        currentChars = loopCr.chars;
+        yield { type: "compacted", before: loopCr.before, after: loopCr.after };
+      }
 
       // 卡死探测：把本回合的工具调用归一化成一个「回合签名」，若同一签名在最近 LOOP_WINDOW
       // 个回合里出现达 LOOP_REPEAT 次，说明模型在反复做完全相同的操作（典型的无限循环，
@@ -800,13 +862,18 @@ export class Agent {
 
   /**
    * 是否需要压缩：已知模型窗口且服务器报告了真实 token 用量时，按窗口比例判断（准确）；
-   * 否则退回字符预算估算（兜底）。
+   * 否则退回字符预算估算（兜底）。chars 为当前待判断的字符数（历史或本轮 contents）。
    */
-  private needsCompact(): boolean {
+  private needsCompactFor(chars: number): boolean {
     if (this.contextWindow_ > 0 && this.lastPromptTokens_ > 0) {
       return this.lastPromptTokens_ > this.contextWindow_ * COMPACT_THRESHOLD;
     }
-    return this.historyCharSize() > this.contextBudget_;
+    return chars > this.contextBudget_;
+  }
+
+  /** 历史是否需要压缩（用增量缓存的 historyChars 判断）。 */
+  private needsCompact(): boolean {
+    return this.needsCompactFor(this.historyChars);
   }
 
   /** 历史超过预算时自动压缩；signal 可让压缩过程中的模型调用被中断。 */
@@ -819,6 +886,23 @@ export class Agent {
     return { compacted: true, before, after: this.history.length };
   }
 
+  /**
+   * 在 run() 循环内压缩当前 contents：工具结果追加后检查是否超预算，
+   * 超了就就地压缩 contents 并返回新字符数。
+   * 之前只在 run() 起点检查压缩，单次长任务（多轮工具调用）中途历史无限增长会超窗失败。
+   */
+  private async compactContentsIfNeeded(
+    contents: Content[],
+    currentChars: number,
+    signal?: AbortSignal,
+  ): Promise<{ compacted: boolean; before: number; after: number; chars: number }> {
+    if (!this.needsCompactFor(currentChars)) {
+      return { compacted: false, before: contents.length, after: contents.length, chars: currentChars };
+    }
+    const r = await this.compactArray(contents, signal);
+    return { compacted: r.compacted, before: r.before, after: r.after, chars: r.chars };
+  }
+
   /** 手动触发压缩（如 REPL 的 /compact）。可附加"重点保留什么"的指示。返回压缩前后的历史条数。 */
   async compact(instruction?: string): Promise<{ before: number; after: number }> {
     const before = this.history.length;
@@ -828,12 +912,31 @@ export class Agent {
 
   /** 压缩核心：把较早的部分摘要化，保留最近若干条原文。 */
   private async compactCore(signal?: AbortSignal, instruction?: string): Promise<void> {
+    const r = await this.compactArray(this.history, signal, instruction);
+    if (r.compacted) {
+      // compactArray 就地修改了 this.history 的内容（length=0 + push），引用不变。
+      // 这里只需同步字符缓存；token 计数已在 compactArray 内清零。
+      this.historyChars = r.chars;
+    }
+  }
+
+  /**
+   * 就地压缩给定内容数组：把较早部分摘要化，保留最近若干条原文。
+   * 修改 arr 的内容（length=0 + push 新内容），保持引用不变；返回新字符数与前后条数。
+   * 没有可压缩前缀时也清零 lastPromptTokens_，避免超标的旧用量每轮空触发压缩。
+   */
+  private async compactArray(
+    arr: Content[],
+    signal?: AbortSignal,
+    instruction?: string,
+  ): Promise<{ chars: number; before: number; after: number; compacted: boolean }> {
+    const before = arr.length;
     // 找到保留后缀的起点：倒数 KEEP_RECENT 条起，向后对齐到一个"真实用户消息"的回合边界，
     // 避免保留的后缀以"孤立的工具结果"开头（其对应的 functionCall 已被摘要掉）。
-    const fallback = Math.max(0, this.history.length - this.keepRecent_);
+    const fallback = Math.max(0, arr.length - this.keepRecent_);
     let cut = fallback;
-    while (cut < this.history.length) {
-      const c = this.history[cut];
+    while (cut < arr.length) {
+      const c = arr[cut];
       if (c && c.role === "user" && (c.parts ?? []).some((p) => typeof p.text === "string")) {
         break;
       }
@@ -841,32 +944,35 @@ export class Agent {
     }
     // 末尾 KEEP_RECENT 条全是工具结果（无真实用户消息）时，回退到原始切分点，
     // 避免把最近上下文整体吞进摘要导致近期工具结果丢失。
-    if (cut >= this.history.length) cut = fallback;
-    const older = this.history.slice(0, cut);
-    const recent = this.history.slice(cut);
+    if (cut >= arr.length) cut = fallback;
+    const older = arr.slice(0, cut);
+    const recent = arr.slice(cut);
     if (older.length === 0) {
-      // 没有可压缩的前缀（历史全在保留窗口内）：也要清零 token 计数，
+      // 没有可压缩的前缀（全在保留窗口内）：也要清零 token 计数，
       // 否则超标的旧用量会让每一轮都空触发一次"压缩"。
       this.lastPromptTokens_ = 0;
-      return;
+      return { chars: Agent.arrayChars(arr), before, after: arr.length, compacted: false };
     }
 
     const summary = await this.summarize(older, signal, instruction);
     // 摘要以 user+model 成对注入，保证与后续 recent（以 user 开头）交替合法。
-    this.history = [
+    const compressed: Content[] = [
       { role: "user", parts: [{ text: "（以下是此前较早对话的压缩摘要，供你参考上下文）" }] },
       { role: "model", parts: [{ text: summary }] },
       ...recent,
     ];
-    // 历史整体替换后重置字符缓存（无法增量，因为结构已变）。
-    this.recomputeHistoryChars();
+    arr.length = 0;
+    arr.push(...compressed);
     // 压缩后旧的 token 用量已失真（对应压缩前的历史），清零等下一次调用刷新，避免立即重复触发。
     this.lastPromptTokens_ = 0;
+    return { chars: Agent.arrayChars(compressed), before, after: compressed.length, compacted: true };
   }
 
-  /** 历史字符数（增量缓存，O(1)）。仅 compactIfNeeded 用于压缩判断。 */
-  private historyCharSize(): number {
-    return this.historyChars;
+  /** 计算内容数组的总字符数（压缩后整体替换场景用，无法增量）。 */
+  private static arrayChars(arr: Content[]): number {
+    let n = 0;
+    for (const c of arr) n += Agent.contentChars(c);
+    return n;
   }
 
   /**

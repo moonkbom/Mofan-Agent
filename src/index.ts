@@ -17,12 +17,12 @@ import { startRepl } from "./repl.js";
 import { renderEvent } from "./render.js";
 import { promptApproval } from "./approval.js";
 import { loadSkillsFrom, findSkill, buildSkillInput } from "./skills.js";
-import { loadMemory } from "./memory.js";
+import { loadMergedMemory } from "./memory.js";
 import { ChangeTracker } from "./changes.js";
 import { PlanStore } from "./plan.js";
 import { loadProjectConfig } from "./project-config.js";
 import { expandMentions } from "./mentions.js";
-import { buildToolContext, makePlanner, makeDelegate } from "./runtime.js";
+import { buildToolContext, makePlanner, makeDelegate, type DelegateOptions } from "./runtime.js";
 import { loadAgentDefsFrom } from "./agents.js";
 import { startServer } from "./server.js";
 import { connectMcp } from "./mcp.js";
@@ -125,7 +125,11 @@ program
         confineWrites: sandboxProfile !== undefined,
       };
       const registry = new ToolRegistry(ctx);
-      const memory = await loadMemory();
+      // 项目独立记忆路径：autoMemory 写入此处，启动时也要读回（之前只读全局，写入与读取分叉）。
+      const projectMemoryFile = path.join(cwd, ".agent", "memory.md");
+      // 合并全局用户偏好（如"永远用中文回复"）+ 项目独立记忆，两者都注入系统提示词。
+      // 写入路径仍由 autoMemory.getFile 控制（项目本地），合并仅作用于读取侧。
+      const memory = await loadMergedMemory(projectMemoryFile);
       const project = await loadProjectConfig(cwd);
       if (project) {
         logger.info(`已加载项目配置：${color.gray(project.path)}`);
@@ -149,15 +153,6 @@ program
         process.on("exit", () => mcpClients.forEach((c) => c.stop()));
       }
 
-      // 子 Agent 调度器：按名字选类型（无名字则只读调研子 Agent），deny 规则仍生效。
-      ctx.delegate = makeDelegate(
-        llm,
-        cwd,
-        agentDefs,
-        project?.content,
-        memory,
-        (tool, args) => permissions.check(tool, args),
-      );
       // 审计日志：之前 AuditLogger 代码完整但从未实例化，所有审计调用为空操作。
       // 这里在 Agent 创建时显式注入；filePath 存到 cwd 外（~/.agent/audit.log）防篡改，
       // 符合 project_memory 中"Audit logs must be stored outside the project directory"的硬约束。
@@ -170,7 +165,6 @@ program
       // 导致归并整理永不触发、项目独立记忆未启用。这里补齐：
       // - getFile 返回当前项目专属记忆路径（每个项目独立 memory，避免跨项目串扰）
       // - getStrongLLM 找多模型配置中 roles 含 "reasoning" 的模型，构造独立 LLM 实例做归并
-      const projectMemoryFile = path.join(cwd, ".agent", "memory.md");
       const getStrongLLM = makeStrongLLMGetter(config);
       const agent = new Agent(llm, registry, {
         cwd,
@@ -186,6 +180,26 @@ program
         auditLogger,
         autoMemory: createAutoMemory(llm, true, () => projectMemoryFile, getStrongLLM),
       });
+
+      // 子 Agent 调度器：按名字选类型（无名字则只读调研子 Agent），deny 规则仍生效。
+      // 放在 agent 创建之后，以便通过 getParentContext 注入父 Agent 的 goal + 最近对话摘要，
+      // 让子 Agent 知道父任务背景（之前完全不传，子 Agent 两眼一抹黑，task 必须完全自洽）。
+      // 同时注入 auditLogger（合规：子 Agent 调用工具也要留痕）与 contextWindow/contextBudget
+      // （长任务不会过早截断），从主 Agent 复用相同的窗口配置。
+      ctx.delegate = makeDelegate(
+        llm,
+        cwd,
+        agentDefs,
+        project?.content,
+        memory,
+        (tool, args) => permissions.check(tool, args),
+        {
+          getParentContext: () => agent.getDelegateContext(),
+          auditLogger,
+          contextWindow: agent.contextWindow,
+          contextBudget: agent.contextBudget,
+        },
+      );
 
       // 加载技能：内置 skills/（随程序发布）+ 当前目录 skills/（项目级，可覆盖内置）。
       const builtinSkillsDir = fileURLToPath(new URL("../skills", import.meta.url));
@@ -302,7 +316,9 @@ program
 
     const cwd = process.cwd();
     const llm = createLLM(config);
-    const memory = await loadMemory();
+    // serve 模式同样合并全局 + 项目独立记忆（与 CLI 模式保持一致）。
+    const projectMemoryFile = path.join(cwd, ".agent", "memory.md");
+    const memory = await loadMergedMemory(projectMemoryFile);
     const project = await loadProjectConfig(cwd);
     const token = opts.token || process.env.AGENT_SERVE_TOKEN || undefined;
 
@@ -316,14 +332,15 @@ program
       filePath: path.join(os.homedir(), ".agent", "audit.log"),
       enabled: true,
     });
-    const projectMemoryFile = path.join(cwd, ".agent", "memory.md");
     const getStrongLLM = makeStrongLLMGetter(config);
+    // serve 模式同样为子 Agent 注入审计日志器（合规：所有工具调用都要留痕）。
+    const delegateOpts: DelegateOptions = { auditLogger };
     startServer({
       host: opts.host,
       port: opts.port,
       token,
       makeAgent: () =>
-        new Agent(llm, new ToolRegistry(buildToolContext(llm, cwd, project?.content)), {
+        new Agent(llm, new ToolRegistry(buildToolContext(llm, cwd, project?.content, [], delegateOpts)), {
           cwd,
           autoApprove: true,
           memory,

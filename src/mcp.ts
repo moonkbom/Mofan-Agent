@@ -371,6 +371,70 @@ export function mcpResourceTools(client: McpClient): Tool[] {
   ];
 }
 
+/**
+ * 把 MCP 提示词能力包装成两个工具：列出可用模板、按名字+参数渲染（服务器声明 prompts 能力时才注册）。
+ * 模型可据此发现并使用 MCP 服务器提供的提示词模板（如代码审查模板、提交信息模板等）。
+ */
+export function mcpPromptTools(client: McpClient): Tool[] {
+  const srv = client.serverName;
+  return [
+    {
+      name: `mcp__${srv}__listPrompts`,
+      description: `列出 MCP 服务器「${srv}」提供的提示词模板（如审查/生成/分析模板），返回名字与所需参数；用 mcp__${srv}__getPrompt 渲染具体内容。`,
+      parameters: { type: "OBJECT" as const },
+      parametersJsonSchema: { type: "object", properties: {} },
+      async execute(): Promise<ToolResult> {
+        try {
+          const list = await client.listPrompts();
+          if (list.length === 0) return { ok: true, output: "（该服务器当前没有提示词模板）" };
+          const lines = list.map((p) => {
+            const args = p.arguments && p.arguments.length > 0
+              ? `（参数：${p.arguments.map((a) => a.required ? `${a.name}!` : a.name).join(", ")}）`
+              : "";
+            return `- ${p.name}${args}${p.description ? `：${p.description}` : ""}`;
+          });
+          return { ok: true, output: lines.join("\n") };
+        } catch (err) {
+          return { ok: false, output: `列出提示词失败：${err instanceof Error ? err.message : String(err)}` };
+        }
+      },
+    },
+    {
+      name: `mcp__${srv}__getPrompt`,
+      description: `渲染 MCP 服务器「${srv}」的一个提示词模板为纯文本（先用 listPrompts 拿名字与所需参数）。`,
+      parameters: { type: "OBJECT" as const },
+      parametersJsonSchema: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "提示词模板名字（来自 listPrompts）" },
+          args: {
+            type: "object",
+            description: "模板所需参数的键值对（见 listPrompts 返回的参数列表）",
+            additionalProperties: true,
+          },
+        },
+        required: ["name"],
+      },
+      async execute(args: Record<string, unknown>): Promise<ToolResult> {
+        const name = typeof args.name === "string" ? args.name.trim() : "";
+        if (!name) return { ok: false, output: "参数 name 必须为非空字符串" };
+        const templateArgs: Record<string, string> = {};
+        if (args.args && typeof args.args === "object") {
+          for (const [k, v] of Object.entries(args.args as Record<string, unknown>)) {
+            templateArgs[k] = typeof v === "string" ? v : String(v);
+          }
+        }
+        try {
+          const text = await client.getPrompt(name, templateArgs);
+          return { ok: true, output: text || "（模板渲染结果为空）" };
+        } catch (err) {
+          return { ok: false, output: `渲染提示词失败：${err instanceof Error ? err.message : String(err)}` };
+        }
+      },
+    },
+  ];
+}
+
 /** 读取 MCP 配置（全局 + 项目，项目覆盖全局）。 */
 export async function loadMcpConfig(cwd: string): Promise<Record<string, McpServerConfig>> {
   const files = [
@@ -407,8 +471,31 @@ export async function connectMcp(cwd: string, registry: ToolRegistry): Promise<M
           /* 名称冲突则跳过该工具 */
         }
       }
+      // 资源能力：服务器声明 resources 时注册 listResources/readResource 工具，让模型能发现并读取资源。
+      // 之前 mcpResourceTools 定义了却从未调用，导致 MCP 资源能力对模型完全不可见（死代码）。
+      const resourceTools = client.hasResources ? mcpResourceTools(client) : [];
+      for (const t of resourceTools) {
+        try {
+          registry.register(t);
+        } catch {
+          /* 名称冲突则跳过 */
+        }
+      }
+      // 提示词能力：服务器声明 prompts 时注册 listPrompts/getPrompt 工具，让模型能发现并渲染提示词模板。
+      // 之前 hasPrompts/listPrompts/getPrompt 定义了却从未调用，MCP 提示词能力对模型完全不可见。
+      const promptTools = client.hasPrompts ? mcpPromptTools(client) : [];
+      for (const t of promptTools) {
+        try {
+          registry.register(t);
+        } catch {
+          /* 名称冲突则跳过 */
+        }
+      }
       clients.push(client);
-      logger.info(`已接入 MCP「${name}」：${tools.length} 个工具`);
+      const caps: string[] = [`${tools.length} 工具`];
+      if (resourceTools.length > 0) caps.push(`${resourceTools.length} 资源工具`);
+      if (promptTools.length > 0) caps.push(`${promptTools.length} 提示词工具`);
+      logger.info(`已接入 MCP「${name}」：${caps.join(" · ")}`);
     } catch (err) {
       logger.warn(`接入 MCP「${name}」失败：${err instanceof Error ? err.message : String(err)}`);
       client.stop();

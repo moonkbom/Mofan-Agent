@@ -131,12 +131,17 @@
   .brand { display: flex; align-items: center; gap: 9px; padding: 8px 14px 4px; -webkit-app-region: drag; }
   .brand-logo { width: 32px; height: 32px; -webkit-app-region: no-drag; }
   .brand-name { font-size: 16px; font-weight: 700; letter-spacing: .3px; color: var(--text); }
+  .agent-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; margin-left: auto; margin-right: 6px; background: var(--dim); transition: background .3s, box-shadow .3s; -webkit-app-region: no-drag; }
+  .agent-dot.online { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .agent-dot.thinking { background: var(--link); box-shadow: 0 0 8px var(--link); animation: agentDotPulse .8s ease-in-out infinite; }
+  .agent-dot.error { background: var(--red); box-shadow: 0 0 6px var(--red); }
+  @keyframes agentDotPulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .5; transform: scale(1.3); } }
   #sidebar.hidden { margin-left: -262px; }
   .drag { height: 40px; flex-shrink: 0; -webkit-app-region: drag; }
   .nav { padding: 0 8px; }
   .nav-item { display: flex; align-items: center; gap: 11px; width: 100%; text-align: left; padding: 8px 10px; border-radius: 9px; font-size: 14px; color: var(--text); }
   .nav-item:hover { background: var(--hover); }
-  .nav-item.on { background: var(--active); }
+  .nav-item.on { background: linear-gradient(90deg, color-mix(in srgb, var(--link) 18%, transparent), var(--active)); }
   .nav-item svg { width: 17px; height: 17px; opacity: .8; flex-shrink: 0; }
   .sec-label { font-size: 12px; color: var(--dim); padding: 18px 16px 5px; }
   .side-scroll { flex: 1; overflow-y: auto; padding-bottom: 8px; }
@@ -146,7 +151,7 @@
   .p-item.on .c-more { background: var(--active); }
   .p-item .c-more { background: var(--sidebar); }
   .p-item:hover { background: var(--hover); }
-  .p-item.on { background: var(--active); color: #fff; }
+  .p-item.on { background: linear-gradient(90deg, color-mix(in srgb, var(--link) 18%, transparent), var(--active)); color: #fff; }
   .p-item svg { width: 15px; height: 15px; opacity: .6; flex-shrink: 0; }
   .p-item span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .empty { font-size: 12.5px; color: var(--dim); padding: 4px 16px; }
@@ -156,7 +161,7 @@
   .clist { padding: 0 8px; }
   .c-item { display: flex; align-items: baseline; gap: 8px; width: 100%; text-align: left; padding: 7px 10px; border-radius: 9px; }
   .c-item:hover { background: var(--hover); }
-  .c-item.on { background: var(--active); }
+  .c-item.on { background: linear-gradient(90deg, color-mix(in srgb, var(--link) 18%, transparent), var(--active)); }
   .c-item .ct { flex: 1; min-width: 0; font-size: 13.5px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .c-item { position: relative; cursor: pointer; }
   .c-item .cd { flex-shrink: 0; font-size: 12px; color: var(--dim); }
@@ -382,6 +387,21 @@
   .codeblock { margin: 12px 0; border-radius: 12px; overflow: hidden; border: 1px solid var(--border); background: #1a1917; }
   .cb-h { display: flex; align-items: center; justify-content: space-between; padding: 7px 14px; font-size: 12px; color: var(--faint); font-family: var(--mono); border-bottom: 1px solid var(--border); }
   .cb-copy { color: var(--faint); font-size: 12px; } .cb-copy:hover { color: var(--text); }
+  /* 代码块终端装饰：macOS 风格红黄绿圆点 */
+  .cb-h::before {
+    content: ""; display: flex; gap: 6px; margin-right: 8px; flex-shrink: 0;
+    width: 36px; height: 10px;
+    background:
+      radial-gradient(circle at 5px 5px, #ff5f57 0, #ff5f57 5px, transparent 5px),
+      radial-gradient(circle at 18px 5px, #febc2e 0, #febc2e 5px, transparent 5px),
+      radial-gradient(circle at 31px 5px, #28c840 0, #28c840 5px, transparent 5px);
+  }
+  body.codex .cb-h::before {
+    background:
+      radial-gradient(circle at 5px 5px, #555 0, #555 5px, transparent 5px),
+      radial-gradient(circle at 18px 5px, #555 0, #555 5px, transparent 5px),
+      radial-gradient(circle at 31px 5px, #555 0, #555 5px, transparent 5px);
+  }
   .codeblock pre { margin: 0; padding: 14px; overflow-x: auto; }
   .codeblock code.hljs { font-family: var(--mono); font-size: 13px; line-height: 1.55; background: transparent; padding: 0; display: block; }
   .hljs { color: #cdc8bf; }
@@ -659,8 +679,16 @@
   .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
   .card { border: 1px solid var(--border2); border-radius: 14px; padding: 16px; cursor: pointer; display: flex; gap: 12px; align-items: flex-start; }
   .card:hover { background: var(--hover); }
-  .card.sel { background: rgba(255,255,255,.05); border-color: rgba(255,255,255,.28); }
-  body.light .card.sel { background: rgba(0,0,0,.04); border-color: rgba(0,0,0,.35); }
+  .card.sel {
+  background: color-mix(in srgb, var(--link) 6%, transparent);
+  border-color: color-mix(in srgb, var(--link) 40%, var(--border2));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--link) 15%, transparent);
+}
+body.light .card.sel {
+  background: color-mix(in srgb, var(--link) 4%, transparent);
+  border-color: color-mix(in srgb, var(--link) 40%, var(--border2));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--link) 15%, transparent);
+}
   #themeCards { grid-template-columns: 1fr 1fr 1fr; }
   .theme-card { flex-direction: column; gap: 4px; }
   .card .ci { width: 26px; height: 26px; opacity: .85; flex-shrink: 0; }
@@ -734,6 +762,296 @@
   /* 实时引擎指示：API 接管期间，模型芯片整体切换为一行琥珀脉动（单行截断，不换行不叠标签） */
   .apirun-live { color: var(--amber); font-size: 12px; font-weight: 600; white-space: nowrap; max-width: 250px; overflow: hidden; text-overflow: ellipsis; display: inline-block; vertical-align: middle; animation: apirunPulse 1.2s ease-in-out infinite; }
   @keyframes apirunPulse { 0%, 100% { opacity: 1; } 50% { opacity: .5; } }
+
+  /* ═══════════ Agent 氛围视觉精修 ═══════════ */
+
+  /* ── 全局：网格背景纹理 ── */
+  #root::before {
+    content: ""; position: fixed; inset: 0; z-index: 0; pointer-events: none;
+    background-image:
+      linear-gradient(rgba(255,255,255,.015) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,.015) 1px, transparent 1px);
+    background-size: 48px 48px;
+  }
+  body.light #root::before {
+    background-image:
+      linear-gradient(rgba(0,0,0,.025) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(0,0,0,.025) 1px, transparent 1px);
+  }
+  body.iceblue #root::before {
+    background-image:
+      linear-gradient(rgba(15,120,170,.04) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(15,120,170,.04) 1px, transparent 1px);
+  }
+  body.icedark #root::before {
+    background-image:
+      linear-gradient(rgba(120,200,240,.03) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(120,200,240,.03) 1px, transparent 1px);
+  }
+  body.codex #root::before {
+    background-image:
+      linear-gradient(rgba(255,255,255,.008) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,.008) 1px, transparent 1px);
+  }
+  /* 侧栏、主区、工作面板需要 z-index 1 才能在网格之上（设置面板 z-index 40 无需此规则） */
+  #sidebar, #main, #workPanel { position: relative; z-index: 1; }
+
+  /* ── 顶部栏：渐变底边 ── */
+  #topbar {
+    border-bottom: 1px solid transparent;
+    background: linear-gradient(to bottom, var(--bg) 60%, transparent);
+    position: relative; z-index: 2;
+  }
+  #topbar::after {
+    content: ""; position: absolute; bottom: 0; left: 12px; right: 12px; height: 1px;
+    background: linear-gradient(90deg, transparent, var(--border2), transparent);
+  }
+
+  /* ── 阶段芯片：外圈光晕 ── */
+  .phase-chip.show {
+    box-shadow: 0 0 8px rgba(217,119,87,.15);
+    transition: box-shadow .3s;
+  }
+  .phase-chip.thinking.show, .phase-chip.planning.show { box-shadow: 0 0 10px rgba(217,119,87,.2); }
+  .phase-chip.writing.show, .phase-chip.applying.show { box-shadow: 0 0 10px rgba(217,164,65,.2); }
+  .phase-chip.running.show, .phase-chip.fixing.show { box-shadow: 0 0 10px rgba(108,192,130,.2); }
+  .phase-chip.done.show { box-shadow: 0 0 6px rgba(108,192,130,.15); }
+
+  /* ── 侧边栏：品牌区分隔 ── */
+  .brand {
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 10px; margin-bottom: 2px;
+  }
+  /* 项目/对话选中项：左侧微光指示 */
+  .p-item.on::before, .c-item.on::before, .nav-item.on::before {
+    content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 3px;
+    background: var(--link); border-radius: 0 3px 3px 0; opacity: .8;
+  }
+  .p-item, .c-item, .nav-item { position: relative; overflow: visible; }
+  .p-item.on, .c-item.on, .nav-item.on { padding-left: 13px; }
+
+  /* ── 输入区：聚焦光晕增强 ── */
+  .composer {
+    transition: border-color .2s, box-shadow .25s;
+  }
+  .composer:focus-within {
+    border-color: color-mix(in srgb, var(--link) 50%, transparent);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--link) 8%, transparent), 0 0 20px color-mix(in srgb, var(--link) 4%, transparent);
+  }
+  /* 发送按钮：悬浮阴影 */
+  .send { transition: .15s; }
+  .send:hover:not(:disabled) { transform: scale(1.05); box-shadow: 0 2px 12px color-mix(in srgb, var(--link) 30%, transparent); }
+
+  /* ── 消息区：AI 回复标记微光 ── */
+  .turn.bot::before {
+    text-shadow: 0 0 6px color-mix(in srgb, var(--link) 30%, transparent);
+    transition: text-shadow .3s;
+  }
+  /* 消息入场：弹性缩放 */
+  @keyframes turnIn {
+    from { opacity: 0; transform: translateY(12px) scale(.97); }
+    to { opacity: 1; transform: none; }
+  }
+  /* 代码块：左边界光 */
+  .codeblock {
+    border-left: 2px solid var(--border2);
+    transition: border-left-color .3s;
+  }
+  .codeblock:hover { border-left-color: var(--link); }
+  /* 工具行：hover 微光 */
+  .tool-h { transition: background .15s, box-shadow .15s; }
+  .tool-h:hover { box-shadow: inset 3px 0 0 var(--link); }
+
+  /* ── 按钮 hover 微缩放 ── */
+  .tb-btn, .wp-ic, .c-round, .nav-item, .foot-btn, .set-item, .c-pill, .c-model {
+    transition: transform .12s, background .12s, color .12s;
+  }
+  .tb-btn:hover, .wp-ic:hover, .c-round:hover, .nav-item:hover, .foot-btn:hover, .set-item:hover, .c-pill:hover:not(.opt) {
+    transform: scale(1.04);
+  }
+  /* 主按钮微光 */
+  .btn.primary {
+    transition: .15s;
+    box-shadow: 0 2px 8px rgba(0,0,0,.15);
+  }
+  .btn.primary:hover { transform: scale(1.02); box-shadow: 0 4px 16px rgba(0,0,0,.25); }
+
+  /* ── 开关：光晕过渡 ── */
+  .toggle { transition: background .2s, box-shadow .2s; }
+  .toggle.on { box-shadow: 0 0 8px color-mix(in srgb, var(--link) 25%, transparent); }
+
+  /* ── 模态框：背景模糊 ── */
+  .modal-overlay { backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px); }
+
+  /* ── 弹出菜单：边框光晕 ── */
+  .menu {
+    box-shadow: 0 12px 40px rgba(0,0,0,.5), 0 0 0 1px rgba(255,255,255,.04);
+    border-color: rgba(255,255,255,.1);
+  }
+  body.light .menu {
+    box-shadow: 0 12px 40px rgba(0,0,0,.12), 0 0 0 1px rgba(0,0,0,.06);
+  }
+
+  /* ── 确认卡：左侧彩色边条 ── */
+  .appr {
+    border-left: 3px solid var(--amber);
+    transition: border-left-color .3s;
+  }
+  .appr-h { gap: 10px; }
+
+  /* ── 滚动条美化 ── */
+  ::-webkit-scrollbar { width: 7px; height: 7px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(255,255,255,.08); border-radius: 999px; border: 2px solid transparent;
+    background-clip: content-box; transition: background .2s;
+  }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,.16); background-clip: content-box; }
+  body.light ::-webkit-scrollbar-thumb { background: rgba(0,0,0,.1); background-clip: content-box; }
+  body.light ::-webkit-scrollbar-thumb:hover { background: rgba(0,0,0,.18); background-clip: content-box; }
+
+  /* ── 欢迎页 Hero 标题微光 ── */
+  .hero {
+    background: linear-gradient(135deg, var(--text) 0%, var(--link) 100%);
+    -webkit-background-clip: text; background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+
+  /* ── 设置卡：hover 微升 + 光晕 ── */
+  .card { transition: transform .15s, border-color .15s, background .15s, box-shadow .15s; }
+  .card:hover { transform: translateY(-1px); border-color: color-mix(in srgb, var(--link) 30%, var(--border2)); box-shadow: 0 4px 16px rgba(0,0,0,.08); }
+
+  /* ── 顶部栏标题微调 ── */
+  .tb-title { letter-spacing: .3px; }
+
+  /* ── 计划卡微光 ── */
+  .plan-card { border-left: 2px solid var(--link); }
+
+  /* ── 拖动文件提示药丸微光 ── */
+  body.dragging::after {
+    box-shadow: 0 4px 20px rgba(0,0,0,.3);
+  }
+
+  /* ── 扫描线效果：Agent 运行时显示 ── */
+  #main.agent-active #thread::before {
+    content: ""; position: fixed; inset: 0; z-index: 0; pointer-events: none;
+    background: repeating-linear-gradient(
+      0deg,
+      transparent,
+      transparent 2px,
+      rgba(0,0,0,.015) 2px,
+      rgba(0,0,0,.015) 4px
+    );
+  }
+  body.light #main.agent-active #thread::before {
+    background: repeating-linear-gradient(
+      0deg,
+      transparent,
+      transparent 2px,
+      rgba(0,0,0,.008) 2px,
+      rgba(0,0,0,.008) 4px
+    );
+  }
+
+  /* ── composer 边框脉动：Agent 运行时呼吸式闪烁 ── */
+  @keyframes composerBreathe {
+    0%, 100% { border-color: color-mix(in srgb, var(--link) 30%, var(--border2)); }
+    50% { border-color: color-mix(in srgb, var(--link) 55%, var(--border2)); }
+  }
+  #main.agent-active .composer {
+    animation: composerBreathe 2.5s ease-in-out infinite;
+  }
+
+  /* ── Agent 底部进度条：数据流扫描线 ── */
+  .agent-progress {
+    position: fixed; bottom: 0; left: 0; right: 0; height: 2px; z-index: 100;
+    background: linear-gradient(90deg, transparent, var(--link), transparent);
+    background-size: 200% 100%;
+    animation: progressScan 1.5s linear infinite;
+    pointer-events: none;
+  }
+  @keyframes progressScan {
+    0% { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
+  }
+
+  /* ── 设置面板 Agent 氛围 ── */
+  /* 设置导航项：渐变激活态 */
+  .set-item {
+    transition: background .2s, color .2s;
+  }
+  .set-item.on {
+    background: linear-gradient(90deg, color-mix(in srgb, var(--link) 18%, transparent), var(--active));
+  }
+  /* 设置搜索框：聚焦光晕 */
+  .set-search input {
+    transition: border-color .2s, box-shadow .2s;
+  }
+  .set-search input:focus {
+    border-color: color-mix(in srgb, var(--link) 50%, transparent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--link) 8%, transparent);
+    outline: none;
+  }
+  /* 设置分节标题：装饰线 */
+  .set-section {
+    position: relative;
+    padding-bottom: 8px;
+  }
+  .set-section::after {
+    content: ""; position: absolute; bottom: 0; left: 0; width: 32px; height: 2px;
+    border-radius: 1px;
+    background: linear-gradient(90deg, var(--link), transparent);
+  }
+  /* 设置内容区：标签切换微动画 */
+  .set-body {
+    animation: setFadeIn .2s ease;
+  }
+  @keyframes setFadeIn {
+    from { opacity: 0; transform: translateX(8px); }
+    to { opacity: 1; transform: none; }
+  }
+  /* 设置分组标签：微调间距 */
+  .set-grp {
+    letter-spacing: .5px;
+  }
+  /* 设置返回按钮：hover 微动 */
+  .set-back button {
+    transition: color .15s, transform .15s;
+  }
+  .set-back button:hover {
+    transform: translateX(-2px);
+  }
+
+  /* ── 设置行：hover 微背景 ── */
+  .row {
+    transition: background .15s;
+  }
+  .row:hover { background: var(--hover); }
+
+  /* ── 分段选择器：激活态光晕 ── */
+  .segset button.on {
+    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--link) 15%, transparent);
+  }
+
+  /* ── 技能卡：hover 微升 + 边框变色 ── */
+  .skill-card {
+    transition: transform .15s, border-color .15s, box-shadow .15s;
+  }
+  .skill-card:hover {
+    transform: translateY(-1px);
+    border-color: color-mix(in srgb, var(--link) 30%, var(--border));
+    box-shadow: 0 2px 8px rgba(0,0,0,.06);
+  }
+
+  /* ── 下拉选择框：聚焦光晕 ── */
+  .selectbox {
+    transition: border-color .2s, box-shadow .2s;
+  }
+  .selectbox:focus-visible {
+    border-color: color-mix(in srgb, var(--link) 50%, transparent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--link) 8%, transparent);
+    outline: none;
+  }
 </style>
 </head>
 <body>
@@ -741,7 +1059,7 @@
   <!-- 侧栏 -->
   <aside id="sidebar">
     <div class="drag"></div>
-    <div class="brand"><img src="logo.png" alt="Mofan" class="brand-logo"><span class="brand-name">Mofan</span></div>
+    <div class="brand"><img src="logo.png" alt="Mofan" class="brand-logo"><span class="brand-name">Mofan</span><span class="agent-dot" id="agentDot"></span></div>
     <div class="nav">
       <button class="nav-item" id="navNew"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>新对话</button>
       <button class="nav-item" id="navSearch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>搜索</button>

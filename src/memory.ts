@@ -41,3 +41,19 @@ export async function writeMemory(content: string, file?: string): Promise<void>
   await fs.mkdir(path.dirname(target), { recursive: true });
   await fs.writeFile(target, content.trim() + "\n", "utf-8");
 }
+
+/**
+ * 同时读取全局记忆 + 项目独立记忆，合并后注入系统提示词。
+ * 之前 index.ts 启动时 `loadMemory()` 无参只读全局 ~/.agent/memory.md，
+ * 但 createAutoMemory 写入项目本地 .agent/memory.md —— 读与写路径分叉，项目独立记忆永不生效。
+ * 这里合并：全局用户偏好（如"永远用中文回复"）始终生效；项目记忆在存在时追加在后。
+ * 写入路径仍由 autoMemory.getFile 控制（项目本地），不会被合并逻辑污染全局文件。
+ */
+export async function loadMergedMemory(projectFile?: string): Promise<string> {
+  const globalMemory = await loadMemory();
+  if (!projectFile) return globalMemory;
+  const projectMemory = await loadMemory(projectFile);
+  if (!projectMemory) return globalMemory;
+  if (!globalMemory) return projectMemory;
+  return `${globalMemory}\n\n# --- 项目独立记忆 ---\n${projectMemory}`;
+}

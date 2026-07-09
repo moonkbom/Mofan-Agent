@@ -337,11 +337,12 @@
       c.model.innerHTML = state.engine
         ? '<span class="apirun-live" title="现在正由 API 模型干活，结束后自动回到本地模型">⚡' + escapeHtml((state.engine.label || "API") + " · " + (state.engine.phase || "工作") + "中") + "</span>"
         : '<span class="mtag">模型</span><span>' + escapeHtml(short || "模型") + '</span>' + autoTag + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>';
-      const folderChip = state.projectName ? '<span class="ctx-chip"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 6.5C3 5.7 3.7 5 4.5 5h4l2 2h9c.8 0 1.5.7 1.5 1.5v9c0 .8-.7 1.5-1.5 1.5h-15C3.7 19 3 18.3 3 17.5v-11z"/></svg>' + escapeHtml(state.projectName) + "</span>" : "";
+      const folderChip = state.projectName ? '<span class="ctx-chip folder-chip"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 6.5C3 5.7 3.7 5 4.5 5h4l2 2h9c.8 0 1.5.7 1.5 1.5v9c0 .8-.7 1.5-1.5 1.5h-15C3.7 19 3 18.3 3 17.5v-11z"/></svg>' + escapeHtml(state.projectName) + '<button class="chip-x" title="关闭项目">✕</button></span>' : "";
       const planChip = state.planOnce ? '<span class="ctx-chip plan-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 11l3 3 8-8M4 7h6M4 12h4M4 17h8"/></svg>计划模式<button class="chip-x" title="取消">✕</button></span>' : "";
       const chips = planChip + folderChip;
       c.ctxRow.style.display = chips ? "flex" : "none"; c.ctxRow.innerHTML = chips;
       const x = el(".plan-chip .chip-x", c.ctxRow); if (x) x.addEventListener("click", () => { state.planOnce = false; paintComposerMeta(); });
+      const fx = el(".folder-chip .chip-x", c.ctxRow); if (fx) fx.addEventListener("click", () => { state.projectName = ""; state.goal = ""; paintComposerMeta(); renderTopbar(); });
     }
     // 输入框下方提示：随连接真实变化（本地=数据不出机；API=会发到远端）
     const local = !state.baseUrl || /127\.0\.0\.1|localhost|0\.0\.0\.0/.test(state.baseUrl);
@@ -1372,7 +1373,13 @@
         // 全自动开发：把流水线绑到它实际运行的对话上（后续阶段据此续跑/过滤）。
         if (state.autodev && !state.autodev.convId) { state.autodev.convId = ev.convId; adSave(); }
       }
-      if (!ev.convId || ev.convId === state.activeConv) { lastToolFailed = false; setPhase("thinking"); }
+      if (!ev.convId || ev.convId === state.activeConv) {
+        lastToolFailed = false; setPhase("thinking");
+        // Agent 氛围：激活态 + 进度条 —— 仅当前活跃对话才触发，后台运行不干扰当前视图
+        $("main").classList.add("agent-active");
+        if (!$("agentProgress")) { const p = document.createElement("div"); p.id = "agentProgress"; p.className = "agent-progress"; document.body.appendChild(p); }
+        updateAgentDot("thinking");
+      }
       refreshConvs(); syncSend(); return; // 重新拉一遍会话列表：新开的对话立刻出现在侧栏
     }
     // 全自动开发：记录本阶段的结束原因（必须在对话过滤之前——用户切去别的对话也要记）。
@@ -1402,11 +1409,19 @@
     if (state.autodev && doneConv && state.autodev.convId === doneConv) {
       const r = state.adReason; state.adReason = null;
       if (state.activeConv === doneConv) { hideThinking(); updateCtxUse(ctx); addRunFooter(ctx); }
+      // Agent 氛围：解除激活态
+      $("main").classList.remove("agent-active");
+      const ap = $("agentProgress"); if (ap) ap.remove();
+      updateAgentDot("online");
       adAdvance(r || "final");
       return;
     }
     // 后台对话跑完：不打扰当前视图，只更新侧栏/按钮状态。
     if (doneConv && state.activeConv && doneConv !== state.activeConv) return;
+    // Agent 氛围：解除激活态（仅当前活跃对话结束时）
+    $("main").classList.remove("agent-active");
+    const ap = $("agentProgress"); if (ap) ap.remove();
+    updateAgentDot("online");
     hideThinking(); updateCtxUse(ctx); addRunFooter(ctx);
     // 运行期间切走又切回来过 → 视图不完整，重新加载该对话的完整历史。
     if (doneConv && state.activeConv === doneConv && state.viewDirty) { state.viewDirty = false; openConv(doneConv); return; }
@@ -1662,7 +1677,17 @@
     menu.querySelectorAll("[data-pm]").forEach((it) => it.addEventListener("click", async () => {
       const k = it.dataset.pm; closeMenu();
       if (k === "rename") { state.renamingProj = p.path; renderProjects(); }
-      else if (k === "remove") { state.projects = (await api.removeProject(p.path)) || []; renderProjects(); }
+      else if (k === "remove") {
+        const isCurrent = p.path === state.cwd;
+        state.projects = (await api.removeProject(p.path)) || [];
+        if (isCurrent) {
+          // 删的是当前项目：清空对话列表和视图，回首页
+          state.convs = []; state.activeConv = null; state.autodev = null;
+          state.cwd = ""; state.projectName = "";
+          clearThread(); showHome();
+        }
+        renderProjects();
+      }
       else if (k === "wtnew") {
         if (anyRunning()) { addNotice("有任务正在运行，等它结束再开副本", true); return; }
         const r = await api.createWorktree(p.path);
@@ -1814,9 +1839,10 @@
       }
       if (inserted) { console.log(`%c[openConv] ↻ 重新插入 ${inserted} 个未处理审批卡`, "color:#d9a441"); scrollDown(true); }
     }
-    // 切回正在后台跑的对话：标记视图不完整（进行中的细节看不到），跑完自动重载补全。
-    state.viewDirty = isConvRunning(id);
-    if (state.viewDirty) showThinking("任务在后台进行中…完成后自动刷新");
+    // 切回正在后台跑的对话：后端已增量保存历史，上面重建 DOM 时就拿到了最新进度；
+    // 后续事件因 activeConv 已切到本对话会实时渲染，无需再标记 viewDirty / 显示等待消息。
+    // （保留 viewDirty=false 语义：onDone 中的重载逻辑只在切走期间视图不完整时才触发，现已不再需要。）
+    state.viewDirty = false;
     // 重建历史时 .run-meta 元素被覆盖了：用缓存的页脚数据给最后一个 bot turn 恢复页脚（时间/耗时/令牌）
     restoreLastFooter();
     renderConvs(); renderTopbar(); syncSend(); scrollDown(true);
@@ -2975,6 +3001,11 @@
     document.body.classList.toggle("iceblue", theme === "iceblue"); // 冰蓝白
     document.body.classList.toggle("icedark", theme === "icedark"); // 冰蓝黑
   }
+  /* ── Agent 状态指示器：品牌区脉冲点 ── */
+  function updateAgentDot(status) {
+    const dot = $("agentDot"); if (!dot) return;
+    dot.className = "agent-dot" + (status ? " " + status : "");
+  }
   if (mql) mql.addEventListener("change", () => { if ((state.settings.theme || "dark") === "system") applyTheme("system"); });
   /* ── 字号（设置→外观）：UI 基准字号 + 代码块/终端字号，用 CSS 变量全局生效 ── */
   function applyFonts() {
@@ -2993,6 +3024,7 @@
       state.settings = info.settings || {}; state.apiKeySet = !!info.apiKeySet; state.permMode = state.settings.permMode || "default";
       state.modelMode = state.settings.modelMode || "single";
       applyTheme(); applyFonts();
+      updateAgentDot("online");
       state.projects = info.projects || []; state.projectName = state.cwd && state.cwd !== "" ? "" : "";
       // 若 lastCwd 是某个项目，显示项目名
       const known = state.projects.find((p) => p.path === state.cwd);

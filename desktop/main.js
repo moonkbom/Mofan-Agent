@@ -127,7 +127,11 @@ safeHandle("rename-project", (_e, dir, newName) => {
   if (it && n) { it.name = n; it.customName = n; saveStore(); }
   return store.recentProjects;
 });
-safeHandle("remove-project", (_e, dir) => {
+safeHandle("remove-project", async (_e, dir) => {
+  // 删除项目时联动清理该项目的全部会话文件，避免用户还要二次删除对话。
+  try { const c = await loadCore(); await c.session.deleteProjectSessions(dir); } catch (e) { logErr("remove-project:sessions", e); }
+  // 如果删的是当前项目，清掉活跃会话和对话列表
+  if (currentCwd === dir) { sess = null; currentSessionId = null; }
   store.recentProjects = store.recentProjects.filter((p) => p.path !== dir);
   saveStore();
   return store.recentProjects;
@@ -523,7 +527,7 @@ safeHandle("get-info", async () => {
 });
 
 safeHandle("select-folder", async () => {
-  const r = await dialog.showOpenDialog(win, { properties: ["openDirectory"] });
+  const r = await dialog.showOpenDialog(win, { properties: ["openDirectory", "createDirectory"] });
   if (r.canceled || !r.filePaths[0]) return null;
   currentCwd = r.filePaths[0];
   recordProject(currentCwd);
@@ -1793,9 +1797,10 @@ safeOn("run", async (e, payload) => {
     const emit = (o) => e.sender.send("event", Object.assign({ convId: runConvId }, o));
     const localLabel = String((s.config && s.config.model) || "").replace(/^.*\//, "");
     const engineEv = (side, label, phase) => emit({ type: "engine", who: side, label, phase });
-    // 自动模式「API 定蓝图 → 本地照做」：强模型定架构+设计系统，本地全程遵循。
+    // 自动模式「API 定蓝图 → 全程照做」：强模型定架构+设计系统，强模型搭骨架和本地写码都遵循。
     // 只在用户表达开发意图时才生成/注入蓝图；闲聊、问答跳过。蓝图过旧时自动刷新。
-    if (mode !== "plan" && store.settings.modelMode === "auto" && store.settings.reviewerProfile && store.settings.autoPlan !== false && !abort.signal.aborted && !strongEph) {
+    // 不再排除 strongEph：全自动开发的架构/拆计划阶段也是强模型，同样需要蓝图指引（否则强模型搭的骨架没有统一规范，后续本地模型也没有蓝图可注入）。
+    if (mode !== "plan" && store.settings.modelMode === "auto" && store.settings.reviewerProfile && store.settings.autoPlan !== false && !abort.signal.aborted) {
       const dec = bpUtils.blueprintDecision(input, runCwd, blueprintPath);
 
       // 生成蓝图（无蓝图 + 开发意图）
@@ -1833,14 +1838,15 @@ safeOn("run", async (e, payload) => {
         }
       }
 
-      // 注入蓝图（有蓝图 + 开发意图）
+      // 注入蓝图（有蓝图 + 开发意图）→ 作为系统提示词注入，不混入用户消息（否则历史里用户消息被蓝图淹没，看不到用户实际输入）。
       if (dec.inject) {
         const bp = readBlueprint(runCwd);
         if (bp) {
-          // 去掉元数据行再注入，保持蓝图正文干净
           const clean = bp.replace(/<!-- mofan-blueprint-meta:.*?-->/g, "").trim();
-          input = "以下【项目蓝图】是更强的模型为本项目定好的架构与设计规范，是最高准则，请严格遵循（技术选型、文件划分、以及配色/间距/组件/精致细节等设计规范都要落实到位，做出高级、精致的成品，而不只是能跑）：\n\n" + clean + "\n\n【本次任务】\n" + input;
+          s.agent.setBlueprint(clean);
         }
+      } else {
+        s.agent.setBlueprint("");
       }
     }
     // 记录本地这轮的结束原因：stuck（卡死循环）/ max_loops（步数耗尽）说明「本地搞不定」，触发 API 接手。
@@ -1848,6 +1854,14 @@ safeOn("run", async (e, payload) => {
     for await (const ev of runner.run(input, abort.signal, runImages.length ? runImages : undefined)) {
       if (ev && ev.type === "finish") finishEv = ev;
       e.sender.send("event", Object.assign({ convId: runConvId }, ev));
+      // 增量保存：tool_result 后保存当前轮的工具调用，loop 事件时保存上一轮的完整结果（含 functionResponse）。
+      // 用户切走再切回来能看到最新进度（不必等整轮跑完）。
+      if (ev && (ev.type === "tool_result" || ev.type === "loop") && mode !== "plan") {
+        try {
+          const c2 = await loadCore();
+          await c2.session.saveSession(runCwd, runConvId, s.agent.exportHistory());
+        } catch (e2) { logErr("main", e2); }
+      }
     }
 
     // ── 自动模型分工（能者本地干，卡住 API 接）──
@@ -1947,12 +1961,18 @@ safeOn("run", async (e, payload) => {
     if (mode !== "plan") {
       const c = await loadCore();
       // 存到运行时捕获的对话 ID（期间用户可能已切到别的对话）。
-      await c.session.saveSession(runCwd, runConvId, s.agent.exportHistory());
+      // 包 try-catch：写盘失败不该让本轮误报为「出错」——否则会进下面的 catch 发送 finish:error，
+      // 覆盖 agent.run() 已正常发出的 finish:final，导致 autodev 误判为出错而重试当前阶段。
+      try {
+        await c.session.saveSession(runCwd, runConvId, s.agent.exportHistory());
+      } catch (e2) { logErr("main", e2); }
       // 强模型阶段用的是独立会话：把它这轮的完整历史同步回主（本地）会话，保证下一阶段（本地）能接着看到、对话记录不被覆盖。
       if (strongEph && sess && sess.agent && sess !== s) { try { sess.agent.importHistory(s.agent.exportHistory()); } catch (e2) { logErr("strong-sync", e2); } }
     }
   } catch (err) {
-    e.sender.send("event", { type: "finish", reason: "error", loops: 0, error: String((err && err.message) || err), convId: runConvId });
+    // 用户主动中断（abort）会让 fetch 抛 AbortError，这里据实区分「已中断」与「真出错」，避免把暂停误报为出错。
+    const aborted = abort.signal.aborted;
+    e.sender.send("event", { type: "finish", reason: aborted ? "aborted" : "error", loops: 0, error: aborted ? undefined : String((err && err.message) || err), convId: runConvId });
   } finally {
     runs.delete(runConvId);
     // 强模型阶段用的临时会话：跑完清掉它的 shell / 后台进程（它不进 detachedSessions，需单独收）。

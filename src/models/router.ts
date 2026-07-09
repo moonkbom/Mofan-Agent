@@ -277,9 +277,10 @@ export class RoutedLLM implements ModelAdapter {
     systemInstruction?: string,
     signal?: AbortSignal,
   ): Promise<LLMResponse> {
-    // 从最后一条 user 消息提取任务描述
-    const lastUser = contents.filter((c) => c.role === "user").pop();
-    const input = lastUser?.parts?.find((p) => p.text)?.text ?? "";
+    // 反向往前找第一条含真实 text part 的 user 消息作为任务描述。
+    // 工具结果按 OpenAI 兼容协议也以 role:"user" 包装（parts 只含 functionResponse，无 text），
+    // 若取"最后一条 user" 会落到工具结果上 → input="" → isShortInput 命中 → 每轮都误路由到 quick。
+    const input = extractTaskInput(contents);
 
     const decision = this.router.route(input);
     logger.debug(`路由: ${decision.reason}`);
@@ -309,9 +310,8 @@ export class RoutedLLM implements ModelAdapter {
     systemInstruction?: string,
     signal?: AbortSignal,
   ): Promise<AsyncGenerator<LLMResponse>> {
-    // 从最后一条 user 消息提取任务描述
-    const lastUser = contents.filter((c) => c.role === "user").pop();
-    const input = lastUser?.parts?.find((p) => p.text)?.text ?? "";
+    // 同 generate：反向往前找真实 user 文本，避免被工具结果消息污染路由判断。
+    const input = extractTaskInput(contents);
 
     const decision = this.router.route(input);
     logger.debug(`流式路由: ${decision.reason}`);
@@ -333,6 +333,23 @@ export class RoutedLLM implements ModelAdapter {
       throw err;
     }
   }
+}
+
+/**
+ * 从 contents 反向提取任务描述：跳过工具结果消息（role:"user" + 只含 functionResponse part）。
+ * 找到第一条含非空 text 的 user 消息即返回其 text；找不到返回空串。
+ * 这样多轮工具调用场景下，每轮仍按用户最初的真实需求做路由，不会误判为 quick。
+ *
+ * 导出供测试直接验证提取行为：RoutedLLM.generate/generateStream 内部都用此函数。
+ */
+export function extractTaskInput(contents: LLMContent[]): string {
+  for (let i = contents.length - 1; i >= 0; i--) {
+    const c = contents[i]!;
+    if (c.role !== "user") continue;
+    const textPart = c.parts?.find((p) => typeof p.text === "string" && p.text.length > 0);
+    if (textPart && typeof textPart.text === "string") return textPart.text;
+  }
+  return "";
 }
 
 /** 判断错误是否可重试（用于 fallback 决策）。 */
