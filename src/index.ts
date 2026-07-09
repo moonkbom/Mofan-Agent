@@ -3,6 +3,7 @@
 
 import * as readline from "node:readline";
 import * as path from "node:path";
+import * as os from "node:os";
 import { fileURLToPath } from "node:url";
 import { Command } from "commander";
 import { loadConfig } from "./config.js";
@@ -32,6 +33,7 @@ import { loadHooks } from "./hooks.js";
 import { isSandboxAvailable, buildWorkspaceProfile } from "./sandbox.js";
 import { createWorktree } from "./worktree.js";
 import { color, logger } from "./logger.js";
+import { AuditLogger } from "./audit.js";
 
 const program = new Command();
 
@@ -156,6 +158,20 @@ program
         memory,
         (tool, args) => permissions.check(tool, args),
       );
+      // 审计日志：之前 AuditLogger 代码完整但从未实例化，所有审计调用为空操作。
+      // 这里在 Agent 创建时显式注入；filePath 存到 cwd 外（~/.agent/audit.log）防篡改，
+      // 符合 project_memory 中"Audit logs must be stored outside the project directory"的硬约束。
+      const auditLogger = new AuditLogger({
+        cwd,
+        filePath: path.join(os.homedir(), ".agent", "audit.log"),
+        enabled: true,
+      });
+      // 自动记忆归并整理：之前 createAutoMemory 只传 llm，getStrongLLM 与 getFile 均缺失，
+      // 导致归并整理永不触发、项目独立记忆未启用。这里补齐：
+      // - getFile 返回当前项目专属记忆路径（每个项目独立 memory，避免跨项目串扰）
+      // - getStrongLLM 找多模型配置中 roles 含 "reasoning" 的模型，构造独立 LLM 实例做归并
+      const projectMemoryFile = path.join(cwd, ".agent", "memory.md");
+      const getStrongLLM = makeStrongLLMGetter(config);
       const agent = new Agent(llm, registry, {
         cwd,
         userSystemPrompt: config.systemPrompt,
@@ -167,7 +183,8 @@ program
         projectConfig: project?.content,
         checkPermission: (tool, args) => permissions.check(tool, args),
         hooks,
-        autoMemory: createAutoMemory(llm),
+        auditLogger,
+        autoMemory: createAutoMemory(llm, true, () => projectMemoryFile, getStrongLLM),
       });
 
       // 加载技能：内置 skills/（随程序发布）+ 当前目录 skills/（项目级，可覆盖内置）。
@@ -257,6 +274,10 @@ program
             `改动在隔离工作树完成：${worktree.path}（分支 ${worktree.branch}）。合并或丢弃见上方提示。`,
           );
         }
+        // 等待 fire-and-forget 的自动记忆抽取完成（triggerAutoMemory 不 await）。
+        // 否则 process.exit 会立即终止异步任务，记忆无法写入文件。
+        // 这个等待只在 CLI 单次模式生效；REPL/桌面应用进程长期运行，无需等待。
+        await new Promise((r) => setTimeout(r, 8000));
         process.exit(failed ? 1 : 0);
       }
 
@@ -290,6 +311,13 @@ program
     );
 
     // 服务模式无法交互确认，故自动放行（危险命令黑名单仍生效）。
+    const auditLogger = new AuditLogger({
+      cwd,
+      filePath: path.join(os.homedir(), ".agent", "audit.log"),
+      enabled: true,
+    });
+    const projectMemoryFile = path.join(cwd, ".agent", "memory.md");
+    const getStrongLLM = makeStrongLLMGetter(config);
     startServer({
       host: opts.host,
       port: opts.port,
@@ -301,7 +329,8 @@ program
           memory,
           projectConfig: project?.content,
           maxLoops: 30,
-          autoMemory: createAutoMemory(llm),
+          auditLogger,
+          autoMemory: createAutoMemory(llm, true, () => projectMemoryFile, getStrongLLM),
         }),
     });
   });
@@ -315,6 +344,39 @@ function createLLM(config: ReturnType<typeof loadConfig>): LLM {
     return new LLM(config, routed);
   }
   return new LLM(config);
+}
+
+/**
+ * 构造 getStrongLLM 函数：自动记忆归并整理时需要一个"强模型"做摘要合成。
+ * 优先选多模型配置中 roles 含 "reasoning" 的模型；找不到则退回 reasoning/coding 角色任意一个；
+ * 单模型模式下直接返回当前 llm（让归并逻辑自身判断是否触发，避免完全无强模型时记忆无限增长）。
+ * 返回 null 时 autoMemory 会跳过归并（保护记忆不被弱模型乱改）。
+ *
+ * 之前此函数缺失，导致 createAutoMemory 永不调用 consolidateIfNeeded，
+ * 记忆文件无限增长超过阈值也不整理。
+ */
+function makeStrongLLMGetter(
+  config: ReturnType<typeof loadConfig>,
+): () => Promise<LLM | null> {
+  // 单模型模式：没有 modelsConfig，直接用主 llm 做归并（虽然没有"强模型"标签，
+  // 但单模型场景下用户唯一可用模型就是它，不做归并只会让记忆无限增长更糟）。
+  if (!config.modelsConfig) {
+    return async () => new LLM(config);
+  }
+  const models = config.modelsConfig.models.filter((m) => m.enabled);
+  // 优先 reasoning 角色
+  const reasoning = models.find((m) => m.roles.includes("reasoning"));
+  // 次选任意启用模型（按 priority 排序，越小越优先）
+  const fallback = reasoning ?? [...models].sort((a, b) => a.priority - b.priority)[0];
+  if (!fallback) return async () => null;
+  // 用选定模型的 config 构造一个独立 LLM 实例（不带路由，直连该模型）
+  const strongConfig = {
+    ...config,
+    model: fallback.name,
+    baseUrl: fallback.baseUrl,
+    apiKey: fallback.apiKey ?? config.apiKey,
+  };
+  return async () => new LLM(strongConfig);
 }
 
 program.parseAsync(process.argv).catch((err: unknown) => {

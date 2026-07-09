@@ -40,12 +40,24 @@ export class BaseAdapter implements ModelAdapter {
     const res = await withRetry(() => this.post(body, signal), "生成");
     const json = (await res.json()) as {
       choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
+      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
     };
     const choice = json.choices?.[0];
     const text = typeof choice?.message?.content === "string" ? choice.message.content : "";
-    return {
+    const resp: LLMResponse = {
       candidates: [{ content: { parts: [{ text }] }, finishReason: choice?.finish_reason }],
     };
+    // 之前 BaseAdapter 直接丢弃 json.usage，导致 RoutedLLM 多模型场景下
+    // LLM.lastUsage_ 永远是 null，agent.contextTokens 恒为 0，token 级压缩失效。
+    // 这里把 usage 透传到 LLMResponse，由 LLM 类消费回填 lastUsage_。
+    if (json.usage && typeof json.usage.prompt_tokens === "number") {
+      resp.usage = {
+        promptTokens: json.usage.prompt_tokens,
+        completionTokens: json.usage.completion_tokens ?? 0,
+        totalTokens: json.usage.total_tokens ?? json.usage.prompt_tokens,
+      };
+    }
+    return resp;
   }
 
   /** 流式生成，返回分块响应的异步迭代器。 */
@@ -243,11 +255,24 @@ export class BaseAdapter implements ModelAdapter {
               };
               finish_reason?: string;
             }>;
+            usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
           };
           try {
             json = JSON.parse(data);
           } catch {
             continue;
+          }
+          // usage 块通常在最后单独出现（choices 为空），必须先于 choice 判空捕获，
+          // 否则下面 if (!choice) continue 会直接跳过 usage。
+          // 之前这里丢弃 usage，导致流式 + RoutedLLM 场景 token 计数永久为 0。
+          if (json.usage && typeof json.usage.prompt_tokens === "number") {
+            yield {
+              usage: {
+                promptTokens: json.usage.prompt_tokens,
+                completionTokens: json.usage.completion_tokens ?? 0,
+                totalTokens: json.usage.total_tokens ?? json.usage.prompt_tokens,
+              },
+            };
           }
           const choice = json.choices?.[0];
           if (!choice) continue;

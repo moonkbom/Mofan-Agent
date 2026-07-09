@@ -70,6 +70,13 @@ export interface ToolParameterSchema {
   required?: string[];
   items?: ToolParameterSchema;
   enum?: string[];
+  /** 额外约束（与 JSON Schema 对齐，用于校验器）。 */
+  additionalProperties?: boolean;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  minimum?: number;
+  maximum?: number;
 }
 
 /** 工具接口：声明 + 执行器。execute 必须为 async，统一错误处理在 registry 包装。 */

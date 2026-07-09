@@ -109,6 +109,18 @@ node dist/index.js
 - `src/memory.ts` / `src/changes.ts` / `src/plan.ts` — 长期记忆、改动撤销与任务计划
 - `skills/` — 内置技能（Markdown 文件，可自由增删）
 
+### 桌面版模块结构
+
+- `desktop/main.js` — 主进程入口，IPC 路由注册，全局状态管理
+- `desktop/app.js` — 渲染进程，UI 渲染与事件处理
+- `desktop/blueprint-utils.js` — 蓝图意图分类与决策（纯函数，零依赖全局状态）
+- `desktop/connections.js` — 连接档案管理、密钥加解密、API 连接测试
+- `desktop/tools.js` — 浏览器/电脑操控工具定义
+- `desktop/scheduler.js` — 定时任务调度器（computeNextRun 纯函数）
+- `desktop/autodev.js` — 全自动开发模板与访谈问题
+- `desktop/preload.js` — Electron preload 脚本
+- `desktop/vendor.js` — 第三方依赖打包
+
 ### 工具调用约定
 
 - **readFile**：输出带行号，支持 `offset` / `limit` 分段读取大文件；行号仅作显示，调用 `editFile` 时 `oldString` 不要包含行号前缀

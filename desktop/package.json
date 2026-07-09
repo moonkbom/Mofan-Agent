@@ -8,6 +8,7 @@
   "repository": "https://github.com/moonkbom/Mofan-Agent",
   "scripts": {
     "start": "electron .",
+    "electron:dev": "NODE_ENV=development electron . --enable-logging",
     "sync-hud": "npm --prefix ../ui run build && rm -rf hud && cp -R ../ui/dist hud",
     "pack": "npm --prefix .. run build && (npm run sync-hud || echo '⚠️  HUD 构建失败：保留上一版 hud 继续打包（修复后重跑 npm run sync-hud）') && electron-builder --dir",
     "dist": "npm --prefix .. run build && npm run sync-hud && electron-builder",
@@ -35,6 +36,10 @@
       "index.html",
       "app.js",
       "autodev.js",
+      "blueprint-utils.js",
+      "connections.js",
+      "tools.js",
+      "scheduler.js",
       "vendor.js",
       "logo.png",
       "hud/**/*"

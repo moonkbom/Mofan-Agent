@@ -11,9 +11,14 @@ const { execFile } = require("node:child_process");
 const { pathToFileURL } = require("node:url");
 
 // 打包后 dist 被放进 App 的 Resources 目录；源码运行时用上一级的 dist。
-const DIST = app.isPackaged
-  ? path.join(process.resourcesPath, "dist")
-  : path.join(__dirname, "..", "dist");
+// 注意：某些 Electron 版本在 `electron .` 开发模式下 app.isPackaged 也会返回 true，
+// 因此额外检查 resourcesPath/dist 是否真实存在，不存在则回退到 __dirname/../dist。
+const DIST = (() => {
+  const packaged = path.join(process.resourcesPath, "dist");
+  const dev = path.join(__dirname, "..", "dist");
+  if (app.isPackaged && fs.existsSync(packaged)) return packaged;
+  return dev;
+})();
 const SKILLS_DIR = path.join(DIST, "..", "skills");
 const AGENTS_DIR = path.join(DIST, "..", "agents"); // 内置子 Agent
 const USER_AGENTS_DIR = path.join(os.homedir(), ".agent", "agents"); // 用户自定义子 Agent（全局）
@@ -24,6 +29,7 @@ async function loadAgentDefs(cwd) {
 function imp(rel) {
   return import(pathToFileURL(path.join(DIST, rel)).href);
 }
+const bpUtils = require("./blueprint-utils");
 
 // ── 错误日志：静默容错不再无声，按天写入 ~/.agent/logs/ ──────
 const LOG_DIR = path.join(os.homedir(), ".agent", "logs");
@@ -34,6 +40,34 @@ function logErr(tag, e) {
     fs.appendFileSync(path.join(LOG_DIR, "desktop-" + new Date().toISOString().slice(0, 10) + ".log"), line);
   } catch {}
   try { console.error("[Agent]", tag, e); } catch {}
+}
+// 调试日志：写入 ~/.agent/logs/debug-YYYY-MM-DD.log（与错误日志分离，方便排查 store/会话状态）
+function dbgLog(msg) {
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    const line = "[" + new Date().toISOString() + "] " + msg + "\n";
+    fs.appendFileSync(path.join(LOG_DIR, "debug-" + new Date().toISOString().slice(0, 10) + ".log"), line);
+  } catch {}
+  try { console.log(msg); } catch {}
+}
+
+// ── IPC 安全包装：所有 handler 统一 try/catch，防止异常导致 IPC 调用 hang 住 ──
+// 用方括号索引调用 ipcMain，避免批量替换时把包装函数自身的调用也替换掉
+const _ipcHandle = ipcMain["handle"].bind(ipcMain);
+const _ipcOn = ipcMain["on"].bind(ipcMain);
+function safeHandle(name, handler) {
+  _ipcHandle(name, async (e, ...args) => {
+    try { return await handler(e, ...args); }
+    catch (err) { logErr("ipc:" + name, err); return { ok: false, error: String((err && err.message) || err) }; }
+  });
+}
+function safeOn(name, handler) {
+  _ipcOn(name, (e, ...args) => {
+    try {
+      const result = handler(e, ...args);
+      if (result && typeof result.then === "function") result.catch((err) => logErr("ipc:" + name, err));
+    } catch (err) { logErr("ipc:" + name, err); }
+  });
 }
 
 // ── 本地持久化（最近项目 / 设置）───────────────────────────
@@ -57,6 +91,9 @@ if (!store.settings.themeMigratedIceblue) { store.settings.theme = "iceblue"; st
 store.connProfiles = Array.isArray(store.connProfiles) ? store.connProfiles : []; // 保存的连接（本地/API 一键切换）
 store.customPresets = Array.isArray(store.customPresets) ? store.customPresets : []; // 用户自定义供应商预设
 if (store.settings.contextWindow === 1000000) store.settings.contextWindow = 0; // 旧默认迁移：0 = 自动从服务检测
+
+// ── 连接管理模块（依赖 store 已初始化）──
+const conn = require("./connections").setupConnections({ store, saveStore, dbgLog, logErr, safeStorage });
 
 // 把「个性化」预设 + 「配置」自定义指令合成一段系统提示（注入 userSystemPrompt）。
 function composeUserPrompt() {
@@ -84,39 +121,21 @@ function recordProject(dir) {
 }
 
 // 项目行 ⋯ 菜单：重命名（仅显示名）/ 从列表移除（不动磁盘上的文件夹）
-ipcMain.handle("rename-project", (_e, dir, newName) => {
+safeHandle("rename-project", (_e, dir, newName) => {
   const it = store.recentProjects.find((p) => p.path === dir);
   const n = String(newName || "").trim();
   if (it && n) { it.name = n; it.customName = n; saveStore(); }
   return store.recentProjects;
 });
-ipcMain.handle("remove-project", (_e, dir) => {
+safeHandle("remove-project", (_e, dir) => {
   store.recentProjects = store.recentProjects.filter((p) => p.path !== dir);
   saveStore();
   return store.recentProjects;
 });
 
 // API Key 用系统钥匙串加密存储（Electron safeStorage）；不可用时退回明文并靠 600 权限兜底。
-function setApiKey(v) {
-  const val = String(v || "").trim();
-  try {
-    if (val && safeStorage.isEncryptionAvailable()) {
-      store.settings.apiKeyEnc = safeStorage.encryptString(val).toString("base64");
-      store.settings.apiKey = "";
-      return;
-    }
-  } catch (e) { logErr("setApiKey", e); }
-  store.settings.apiKey = val;
-  delete store.settings.apiKeyEnc;
-}
-function storedApiKey() {
-  const enc = store.settings.apiKeyEnc;
-  if (enc) {
-    try { if (safeStorage.isEncryptionAvailable()) return safeStorage.decryptString(Buffer.from(enc, "base64")); }
-    catch (e) { logErr("apiKeyDecrypt", e); }
-  }
-  return (store.settings.apiKey || "").trim();
-}
+function setApiKey(v) { return conn.setApiKey(v); }
+function storedApiKey() { return conn.storedApiKey(); }
 function migrateApiKey() { // 旧版明文 → 加密（app ready 后调用）
   try {
     if ((store.settings.apiKey || "").trim() && safeStorage.isEncryptionAvailable()) {
@@ -126,14 +145,9 @@ function migrateApiKey() { // 旧版明文 → 加密（app ready 后调用）
   } catch (e) { logErr("migrateApiKey", e); }
 }
 
-// 把界面里设置的服务地址 / API Key / 模型覆盖到配置上。
-function effectiveConfig(base) {
-  return Object.assign({}, base, {
-    model: store.settings.model || base.model,
-    baseUrl: (store.settings.baseUrl || "").trim() || base.baseUrl,
-    apiKey: storedApiKey() || base.apiKey,
-  });
-}
+function effectiveConfig(base, cwd) { return conn.effectiveConfig(base, cwd); }
+function snapshotProjectConn(cwd) { return conn.snapshotProjectConn(cwd); }
+function applyProjectConn(cwd) { return conn.applyProjectConn(cwd); }
 
 // 自动检测模型上下文窗口：读服务 /models 的 max_model_len（OpenAI 兼容服务常见字段），按 服务|模型 缓存。
 const ctxWinCache = new Map();
@@ -162,6 +176,7 @@ async function effectiveContextWindow(config) {
   if (typeof manual === "number" && manual > 0) return manual; // 手动设置优先
   return detectContextWindow(config);
 }
+async function testConnection(baseUrl, apiKey, timeoutMs) { return conn.testConnection(baseUrl, apiKey, timeoutMs); }
 
 let core = null;
 async function loadCore() {
@@ -206,7 +221,7 @@ function askApproval(req) {
     win?.webContents.send("approval-request", { id, req });
   });
 }
-ipcMain.on("approval-response", (_e, msg) => {
+safeOn("approval-response", (_e, msg) => {
   // 「始终允许」：热更新运行中会话的权限（下次同类调用直接放行，不再弹卡），并持久化到全局规则文件。
   if (msg && typeof msg.always === "string" && msg.always) {
     try { if (sess && sess.perms) sess.perms.addAllow(msg.always); } catch (e2) { logErr("main", e2); }
@@ -248,13 +263,19 @@ async function connectMcpFor(cwd, registry) {
   const c = await loadCore();
   let servers = {};
   try { servers = await c.mcp.loadMcpConfig(cwd); } catch (e2) { logErr("main", e2); }
+  // 单个 MCP 服务器连接超时（ms）：stdio 启动慢、SSE 远端不响应，不能让整个连接流程永久挂起。
+  const MCP_OP_TIMEOUT = 15000;
+  const withTimeout = (p, label) => Promise.race([
+    p,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(label + " 超时（" + MCP_OP_TIMEOUT + "ms）")), MCP_OP_TIMEOUT))
+  ]);
   for (const [name, sc] of Object.entries(servers)) {
     if (gen !== mcpGen) return;
     const type = sc.url ? "sse" : "stdio";
     const client = new c.mcp.McpClient(name, sc);
     try {
-      await client.start();
-      const tools = await client.listTools();
+      await withTimeout(client.start(), "MCP[" + name + "] start");
+      const tools = await withTimeout(client.listTools(), "MCP[" + name + "] listTools");
       for (const t of c.mcp.mcpToolsToTools(client, tools)) { try { registry.register(t); } catch (e2) { logErr("main", e2); } }
       // 资源能力 → 注册 listResources/readResource 两个工具；提示词 → 存进状态供斜杠面板
       let extraTools = 0;
@@ -262,7 +283,7 @@ async function connectMcpFor(cwd, registry) {
         for (const t of c.mcp.mcpResourceTools(client)) { try { registry.register(t); extraTools++; } catch (e2) { logErr("main", e2); } }
       }
       let prompts = [];
-      if (client.hasPrompts) { try { prompts = await client.listPrompts(); } catch (e2) { logErr("mcpPrompts", e2); } }
+      if (client.hasPrompts) { try { prompts = await withTimeout(client.listPrompts(), "MCP[" + name + "] listPrompts"); } catch (e2) { logErr("mcpPrompts", e2); } }
       if (gen !== mcpGen) { try { client.stop(); } catch (e2) { logErr("main", e2); } return; }
       mcpClients.push(client);
       mcpStatus.push({ name, connected: true, tools: tools.length + extraTools, type, prompts });
@@ -274,7 +295,7 @@ async function connectMcpFor(cwd, registry) {
   win?.webContents.send("mcp-updated");
 }
 // MCP 提示词：列出（斜杠面板用）与取正文（插入输入框）。
-ipcMain.handle("list-mcp-prompts", async () => {
+safeHandle("list-mcp-prompts", async () => {
   const out = [];
   for (const st of mcpStatus) {
     if (!st.connected || !Array.isArray(st.prompts)) continue;
@@ -282,13 +303,13 @@ ipcMain.handle("list-mcp-prompts", async () => {
   }
   return out;
 });
-ipcMain.handle("get-mcp-prompt", async (_e, server, name) => {
+safeHandle("get-mcp-prompt", async (_e, server, name) => {
   const client = mcpClients.find((c2) => c2.serverName === server);
   if (!client) return { ok: false, error: "该 MCP 服务器未连接" };
   try { return { ok: true, text: await client.getPrompt(String(name || ""), {}) }; }
   catch (e2) { logErr("mcpPrompt", e2); return { ok: false, error: String((e2 && e2.message) || e2) }; }
 });
-ipcMain.handle("list-mcp", async () => {
+safeHandle("list-mcp", async () => {
   const c = await loadCore();
   let servers = {};
   try { servers = await c.mcp.loadMcpConfig(currentCwd); } catch (e2) { logErr("main", e2); }
@@ -297,7 +318,7 @@ ipcMain.handle("list-mcp", async () => {
     return { name, type: sc.url ? "sse" : "stdio", command: sc.command || "", args: sc.args || [], url: sc.url || "", connected: st ? st.connected : false, tools: st ? st.tools : 0, error: st ? st.error : "" };
   });
 });
-ipcMain.handle("save-mcp", async (_e, srv) => {
+safeHandle("save-mcp", async (_e, srv) => {
   if (!srv || !srv.name) return false;
   const cfg = readMcpFile(); cfg.mcpServers = cfg.mcpServers || {};
   cfg.mcpServers[srv.name] = srv.url ? { url: srv.url } : { command: srv.command || "", args: Array.isArray(srv.args) ? srv.args : String(srv.args || "").split(/\s+/).filter(Boolean) };
@@ -305,20 +326,31 @@ ipcMain.handle("save-mcp", async (_e, srv) => {
   sess = await buildSession(currentCwd);
   return true;
 });
-ipcMain.handle("delete-mcp", async (_e, name) => {
+safeHandle("delete-mcp", async (_e, name) => {
   const cfg = readMcpFile(); if (cfg.mcpServers) delete cfg.mcpServers[name]; writeMcpFile(cfg);
   sess = await buildSession(currentCwd);
   return true;
 });
-ipcMain.handle("reconnect-mcp", async () => { if (sess && sess.registry) await connectMcpFor(currentCwd, sess.registry); return true; });
+safeHandle("reconnect-mcp", async () => {
+  if (!sess || !sess.registry) return true;
+  // reconnect-mcp 也不能永久挂起：connectMcpFor 内部对单个 server 已加 15s 超时，
+  // 但如果 server 数量多，总耗时可能很长。给一个总超时（30s）保底，让前端能收到响应。
+  try {
+    await Promise.race([
+      connectMcpFor(currentCwd, sess.registry),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("reconnect-mcp 总超时（30s）")), 30000))
+    ]);
+  } catch (e) { logErr("reconnect-mcp", e); return { ok: false, error: String((e && e.message) || e) }; }
+  return true;
+});
 
 // ── 钩子（工具执行前后自动跑命令）─────────────────────────
 const HOOKS_FILE = path.join(os.homedir(), ".agent", "hooks.json");
-ipcMain.handle("get-hooks", async () => {
+safeHandle("get-hooks", async () => {
   const cfg = readJson(HOOKS_FILE) || {};
   return { preToolUse: Array.isArray(cfg.preToolUse) ? cfg.preToolUse : [], postToolUse: Array.isArray(cfg.postToolUse) ? cfg.postToolUse : [] };
 });
-ipcMain.handle("save-hooks", async (_e, cfg) => {
+safeHandle("save-hooks", async (_e, cfg) => {
   const clean = {
     preToolUse: (cfg && Array.isArray(cfg.preToolUse) ? cfg.preToolUse : []).filter((r) => r && r.command),
     postToolUse: (cfg && Array.isArray(cfg.postToolUse) ? cfg.postToolUse : []).filter((r) => r && r.command),
@@ -330,11 +362,11 @@ ipcMain.handle("save-hooks", async (_e, cfg) => {
 
 // ── 权限规则（allow/deny 白黑名单）─────────────────────────
 const PERMS_FILE = path.join(os.homedir(), ".agent", "permissions.json");
-ipcMain.handle("get-permissions", async () => {
+safeHandle("get-permissions", async () => {
   const cfg = readJson(PERMS_FILE) || {};
   return { allow: Array.isArray(cfg.allow) ? cfg.allow : [], deny: Array.isArray(cfg.deny) ? cfg.deny : [] };
 });
-ipcMain.handle("save-permissions", async (_e, cfg) => {
+safeHandle("save-permissions", async (_e, cfg) => {
   const clean = {
     allow: (cfg && Array.isArray(cfg.allow) ? cfg.allow : []).filter(Boolean),
     deny: (cfg && Array.isArray(cfg.deny) ? cfg.deny : []).filter(Boolean),
@@ -345,11 +377,11 @@ ipcMain.handle("save-permissions", async (_e, cfg) => {
 });
 
 // ── 子 Agent 管理 ─────────────────────────────────────────
-ipcMain.handle("list-agents", async () => {
+safeHandle("list-agents", async () => {
   const defs = await loadAgentDefs(currentCwd);
   return defs.map((d) => ({ name: d.name, description: d.description, tools: d.tools, prompt: d.prompt, custom: fs.existsSync(path.join(USER_AGENTS_DIR, d.name + ".md")) }));
 });
-ipcMain.handle("save-agent", async (_e, def) => {
+safeHandle("save-agent", async (_e, def) => {
   if (!def || !def.name) return false;
   const name = String(def.name).trim().replace(/[^\w一-龥-]/g, "");
   if (!name) return false;
@@ -358,7 +390,7 @@ ipcMain.handle("save-agent", async (_e, def) => {
   sess = await buildSession(currentCwd);
   return true;
 });
-ipcMain.handle("delete-agent", async (_e, name) => {
+safeHandle("delete-agent", async (_e, name) => {
   try { fs.unlinkSync(path.join(USER_AGENTS_DIR, String(name).replace(/[^\w一-龥-]/g, "") + ".md")); } catch (e2) { logErr("main", e2); }
   sess = await buildSession(currentCwd);
   return true;
@@ -405,15 +437,15 @@ function getBrowserView() {
   return browserView;
 }
 function showBrowserPanel(url) { getBrowserView(); win?.webContents.send("browser-open", { url }); }
-ipcMain.on("browser-bounds", (_e, b) => { if (b && b.width > 0 && b.height > 0) { browserBounds = b; if (browserView) browserView.setBounds(b); } });
-ipcMain.on("browser-visible", (_e, v) => { if (browserView) browserView.setVisible(!!v); });
-ipcMain.on("browser-nav", (_e, action) => {
+safeOn("browser-bounds", (_e, b) => { if (b && b.width > 0 && b.height > 0) { browserBounds = b; if (browserView) browserView.setBounds(b); } });
+safeOn("browser-visible", (_e, v) => { if (browserView) browserView.setVisible(!!v); });
+safeOn("browser-nav", (_e, action) => {
   if (!browserView) return; const wc = browserView.webContents;
   if (action === "back") wc.navigationHistory ? wc.navigationHistory.goBack() : wc.goBack();
   else if (action === "forward") wc.navigationHistory ? wc.navigationHistory.goForward() : wc.goForward();
   else if (action === "reload") wc.reload();
 });
-ipcMain.handle("browser-load", async (_e, url) => {
+safeHandle("browser-load", async (_e, url) => {
   try {
     const wc = getBrowserView().webContents;
     let u = String(url || "").trim(); if (u && !/^https?:|^file:/i.test(u)) u = "http://" + u;
@@ -423,222 +455,22 @@ ipcMain.handle("browser-load", async (_e, url) => {
 });
 const truncate = (s, n) => { s = String(s || ""); return s.length > n ? s.slice(0, n) + "\n…（已截断）" : s; };
 async function browserJS(js) { return getBrowserView().webContents.executeJavaScript(js, true); }
-function browserToolDefs() {
-  const P = { type: "OBJECT" }; // 占位 parameters（真实 schema 走 parametersJsonSchema）
-  return [
-    {
-      name: "browserNavigate", parameters: P,
-      description: "用内置浏览器打开一个网址（会弹出可见浏览器窗口）。返回页面标题和可见文本摘要。可用于查资料、或测试你自己开发的网页（如 http://localhost:3000）。",
-      parametersJsonSchema: { type: "object", properties: { url: { type: "string", description: "要打开的完整网址" } }, required: ["url"] },
-      async execute(args) {
-        try {
-          const wc = getBrowserView().webContents;
-          let url = String(args.url || "").trim();
-          if (url && !/^https?:\/\//i.test(url) && !/^file:/i.test(url)) url = "http://" + url;
-          await wc.loadURL(url);
-          showBrowserPanel(url);
-          const title = wc.getTitle();
-          const text = await browserJS("document.body ? document.body.innerText : ''");
-          return { ok: true, output: "标题：" + title + "\n网址：" + wc.getURL() + "\n\n" + truncate(text, 4000) };
-        } catch (e) { return { ok: false, output: "打开失败：" + String((e && e.message) || e) }; }
-      },
-    },
-    {
-      name: "browserReadText", parameters: P,
-      description: "读取内置浏览器当前页面的可见文本（用于在导航或点击后查看页面内容）。",
-      parametersJsonSchema: { type: "object", properties: {} },
-      async execute() {
-        try { return { ok: true, output: truncate(await browserJS("document.body ? document.body.innerText : ''"), 6000) }; }
-        catch (e) { return { ok: false, output: String((e && e.message) || e) }; }
-      },
-    },
-    {
-      name: "browserClick", parameters: P,
-      description: "点击内置浏览器当前页面上的元素：优先按 CSS 选择器，找不到再按可见文字匹配链接/按钮。",
-      parametersJsonSchema: { type: "object", properties: { selector: { type: "string", description: "CSS 选择器，或元素上的可见文字" } }, required: ["selector"] },
-      async execute(args) {
-        try {
-          const sel = JSON.stringify(String(args.selector || ""));
-          const js = "(function(){var s=" + sel + ";var el=null;try{el=document.querySelector(s);}catch(e){}" +
-            "if(!el){el=[].slice.call(document.querySelectorAll('a,button,[role=button],input[type=submit],summary')).find(function(e){return ((e.innerText||e.value||'')).trim().indexOf(s)>=0;});}" +
-            "if(el){el.click();return '已点击：'+((el.innerText||el.value||el.tagName)).slice(0,60);}return 'NOT_FOUND';})()";
-          const r = await browserJS(js);
-          return r === "NOT_FOUND" ? { ok: false, output: "没找到匹配的元素：" + args.selector } : { ok: true, output: String(r) };
-        } catch (e) { return { ok: false, output: String((e && e.message) || e) }; }
-      },
-    },
-    {
-      name: "browserFill", parameters: P,
-      description: "在内置浏览器当前页面的输入框里填入文字（按 CSS 选择器定位）。",
-      parametersJsonSchema: { type: "object", properties: { selector: { type: "string" }, value: { type: "string" } }, required: ["selector", "value"] },
-      async execute(args) {
-        try {
-          const js = "(function(){var el=document.querySelector(" + JSON.stringify(String(args.selector || "")) + ");if(!el)return 'NOT_FOUND';el.focus();el.value=" + JSON.stringify(String(args.value || "")) + ";el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));return 'OK';})()";
-          const r = await browserJS(js);
-          return r === "NOT_FOUND" ? { ok: false, output: "没找到输入框：" + args.selector } : { ok: true, output: "已填入" };
-        } catch (e) { return { ok: false, output: String((e && e.message) || e) }; }
-      },
-    },
-    {
-      name: "browserScreenshot", parameters: P,
-      description: "把内置浏览器当前页面截图保存为 PNG，返回文件路径（供用户查看，也可用于验证网页外观）。",
-      parametersJsonSchema: { type: "object", properties: {} },
-      async execute() {
-        try {
-          const img = await getBrowserView().webContents.capturePage();
-          const p = path.join(os.tmpdir(), "agent-shot-" + Date.now() + ".png");
-          fs.writeFileSync(p, img.toPNG());
-          return { ok: true, output: "截图已保存：" + p };
-        } catch (e) { return { ok: false, output: String((e && e.message) || e) }; }
-      },
-    },
-  ];
-}
-
-// 电脑操控工具（受设置→电脑操控开关控制；全部为 macOS 原生、只读/低风险动作）。
-// 注意：截图对无视觉的本地模型价值有限，接入带视觉的 API 模型后可组合使用。
-function computerToolDefs() {
-  const { execFile } = require("child_process");
-  const run = (cmd, args, timeout = 15000) => new Promise((resolve) => {
-    execFile(cmd, args, { timeout }, (err, stdout, stderr) => resolve({ err, stdout: String(stdout || ""), stderr: String(stderr || "") }));
-  });
-  const P = { type: "OBJECT" };
-  return [
-    {
-      name: "desktopScreenshot", parameters: P,
-      description: "对整个屏幕截图保存为 PNG，返回文件路径（用于查看当前桌面/其他应用状态，或验证 GUI 操作结果）。",
-      parametersJsonSchema: { type: "object", properties: {} },
-      async execute() {
-        try {
-          const p = path.join(os.tmpdir(), "agent-desktop-" + Date.now() + ".png");
-          const r = await run("screencapture", ["-x", p]);
-          if (r.err || !fs.existsSync(p)) return { ok: false, output: "截图失败（可能缺少屏幕录制权限）：" + (r.stderr || (r.err && r.err.message) || "") };
-          return { ok: true, output: "桌面截图已保存：" + p };
-        } catch (e) { return { ok: false, output: String((e && e.message) || e) }; }
-      },
-    },
-    {
-      name: "openApp", parameters: P,
-      description: "打开一个 macOS 应用程序（等价于 open -a）。例如 Safari、备忘录、Visual Studio Code。",
-      parametersJsonSchema: { type: "object", properties: { app: { type: "string", description: "应用显示名" } }, required: ["app"] },
-      async execute(args) {
-        const app = String(args.app || "").trim();
-        if (!app) return { ok: false, output: "未提供应用名" };
-        const r = await run("open", ["-a", app]);
-        return r.err ? { ok: false, output: "打开失败：" + (r.stderr || r.err.message) } : { ok: true, output: "已打开：" + app };
-      },
-    },
-    {
-      name: "listApps", parameters: P,
-      description: "列出当前正在运行的可见应用程序名称（用于了解桌面上开着哪些窗口）。",
-      parametersJsonSchema: { type: "object", properties: {} },
-      async execute() {
-        const r = await run("osascript", ["-e", 'tell application "System Events" to get name of (every process whose background only is false)']);
-        return r.err ? { ok: false, output: "读取失败：" + (r.stderr || r.err.message) } : { ok: true, output: r.stdout.trim() };
-      },
-    },
-  ];
-}
-
-// 模拟鼠标助手：把 CGEvent 小程序编译进 userData 缓存（首次用编译一次）；缺 clang 则返回清晰错误。
-let cgctlPath = null;
-function ensureCgctl() {
-  if (cgctlPath && fs.existsSync(cgctlPath)) return cgctlPath;
-  const { execFileSync } = require("child_process");
-  const out = path.join(app.getPath("userData"), "agent-cgctl");
-  if (fs.existsSync(out)) { cgctlPath = out; return out; }
-  const src = path.join(app.getPath("userData"), "agent-cgctl.c");
-  const C = [
-    "#include <CoreGraphics/CoreGraphics.h>",
-    "#include <stdlib.h>", "#include <string.h>", "#include <unistd.h>",
-    "int main(int c,char**v){ if(c<2) return 1;",
-    " if(!strcmp(v[1],\"move\")&&c>=4){ CGPoint p=CGPointMake(atof(v[2]),atof(v[3]));",
-    "  CGEventPost(kCGHIDEventTap,CGEventCreateMouseEvent(NULL,kCGEventMouseMoved,p,kCGMouseButtonLeft)); return 0; }",
-    " if(!strcmp(v[1],\"click\")&&c>=4){ CGPoint p=CGPointMake(atof(v[2]),atof(v[3]));",
-    "  int right=(c>4&&!strcmp(v[4],\"right\")), dbl=(c>4&&!strcmp(v[4],\"double\"));",
-    "  CGEventType dn=right?kCGEventRightMouseDown:kCGEventLeftMouseDown, up=right?kCGEventRightMouseUp:kCGEventLeftMouseUp;",
-    "  CGMouseButton b=right?kCGMouseButtonRight:kCGMouseButtonLeft;",
-    "  CGEventPost(kCGHIDEventTap,CGEventCreateMouseEvent(NULL,kCGEventMouseMoved,p,b)); usleep(60000);",
-    "  for(int i=0;i<(dbl?2:1);i++){ CGEventRef d=CGEventCreateMouseEvent(NULL,dn,p,b); if(dbl)CGEventSetIntegerValueField(d,kCGMouseEventClickState,i+1); CGEventPost(kCGHIDEventTap,d); CFRelease(d); usleep(40000);",
-    "   CGEventRef u=CGEventCreateMouseEvent(NULL,up,p,b); if(dbl)CGEventSetIntegerValueField(u,kCGMouseEventClickState,i+1); CGEventPost(kCGHIDEventTap,u); CFRelease(u); usleep(40000);} return 0; }",
-    " return 1; }",
-  ].join("\n");
-  try {
-    fs.writeFileSync(src, C);
-    execFileSync("clang", [src, "-o", out, "-framework", "CoreGraphics", "-framework", "CoreFoundation"], { timeout: 30000 });
-    cgctlPath = out; return out;
-  } catch (e) { logErr("cgctl", e); return null; }
-}
-function computerControlToolDefs() {
-  const { execFile } = require("child_process");
-  const run = (cmd, args, timeout = 15000) => new Promise((resolve) => execFile(cmd, args, { timeout }, (err, so, se) => resolve({ err, stdout: String(so || ""), stderr: String(se || "") })));
-  const P = { type: "OBJECT" };
-  const KEYCODE = { enter: 36, return: 36, tab: 48, space: 49, delete: 51, backspace: 51, escape: 53, esc: 53, left: 123, right: 124, down: 125, up: 126, "return\\n": 36 };
-  return [
-    {
-      name: "computerClick", parameters: P,
-      description: "模拟鼠标点击屏幕坐标（先用 desktopScreenshot 看清位置再点）。坐标为屏幕逻辑坐标（截图左上为原点）。高风险，每次执行前需你确认。",
-      parametersJsonSchema: { type: "object", properties: { x: { type: "number" }, y: { type: "number" }, button: { type: "string", description: "left（默认）/ right" }, double: { type: "boolean", description: "是否双击" } }, required: ["x", "y"] },
-      async execute(args) {
-        const bin = ensureCgctl();
-        if (!bin) return { ok: false, output: "无法模拟点击：本机缺少 clang（请安装 Xcode 命令行工具：xcode-select --install）。" };
-        const extra = args.button === "right" ? "right" : args.double ? "double" : "";
-        const r = await run(bin, ["click", String(args.x), String(args.y), ...(extra ? [extra] : [])]);
-        return r.err ? { ok: false, output: "点击失败（可能缺少辅助功能权限：系统设置→隐私与安全性→辅助功能，勾选 Agent）：" + (r.stderr || r.err.message) } : { ok: true, output: "已在 (" + args.x + ", " + args.y + ") " + (extra || "点击") };
-      },
-    },
-    {
-      name: "computerType", parameters: P,
-      description: "模拟键盘输入一段文字到当前聚焦的输入框（经剪贴板粘贴，兼容中文输入法）。高风险，执行前需你确认。",
-      parametersJsonSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
-      async execute(args) {
-        const text = String(args.text || "");
-        if (!text) return { ok: false, output: "未提供文字" };
-        // 存旧剪贴板→写入新文字→⌘V→尽力还原剪贴板。
-        let old = ""; try { old = require("electron").clipboard.readText(); } catch (e) { logErr("cgctl", e); }
-        try { require("electron").clipboard.writeText(text); } catch (e) { return { ok: false, output: "写剪贴板失败：" + String((e && e.message) || e) }; }
-        const r = await run("osascript", ["-e", 'tell application "System Events" to keystroke "v" using command down']);
-        setTimeout(() => { try { require("electron").clipboard.writeText(old); } catch (e) { logErr("cgctl", e); } }, 600);
-        return r.err ? { ok: false, output: "输入失败（可能缺少辅助功能权限）：" + (r.stderr || r.err.message) } : { ok: true, output: "已输入：" + text.slice(0, 60) };
-      },
-    },
-    {
-      name: "computerKey", parameters: P,
-      description: "模拟按键或快捷键。key 可为 enter/tab/escape/space/delete/up/down/left/right，或组合如 cmd+s、cmd+shift+t。高风险，执行前需你确认。",
-      parametersJsonSchema: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
-      async execute(args) {
-        const key = String(args.key || "").trim().toLowerCase();
-        if (!key) return { ok: false, output: "未提供按键" };
-        if (key.includes("+")) {
-          const parts = key.split("+").map((s) => s.trim());
-          const base = parts.pop();
-          const mods = parts.map((m) => ({ cmd: "command down", command: "command down", ctrl: "control down", control: "control down", shift: "shift down", alt: "option down", option: "option down" }[m])).filter(Boolean);
-          const r = await run("osascript", ["-e", 'tell application "System Events" to keystroke "' + base.replace(/"/g, "") + '" using {' + mods.join(", ") + "}"]);
-          return r.err ? { ok: false, output: "按键失败：" + (r.stderr || r.err.message) } : { ok: true, output: "已按 " + key };
-        }
-        const code = KEYCODE[key];
-        const r = code != null
-          ? await run("osascript", ["-e", 'tell application "System Events" to key code ' + code])
-          : await run("osascript", ["-e", 'tell application "System Events" to keystroke "' + key.replace(/"/g, "") + '"']);
-        return r.err ? { ok: false, output: "按键失败（可能缺少辅助功能权限）：" + (r.stderr || r.err.message) } : { ok: true, output: "已按 " + key };
-      },
-    },
-  ];
-}
+// ── 工具定义模块（浏览器/电脑操控）──
+const tools = require("./tools").setupTools({ getBrowserView, showBrowserPanel, browserJS, truncate, logErr, store, dialog, win, shell, execFile, path, os, fs, app });
+const { computeNextRun } = require("./scheduler");
 
 function disposeSession(s) {
   if (!s || !s.ctx) return;
   try { s.ctx.shell && s.ctx.shell.kill(); } catch (e2) { logErr("main", e2); }
   try { s.ctx.background && s.ctx.background.stopAll(); } catch (e2) { logErr("main", e2); }
+  try { s.ctx.mcpClient && typeof s.ctx.mcpClient.disconnect === "function" && s.ctx.mcpClient.disconnect(); } catch (e2) { logErr("main", e2); }
 }
 async function buildSession(cwd) {
-  // 清理被替换的会话；若它正在跑任务则先退休，跑完（run 的 finally）再清理。
-  if (sess) {
-    if (sessInUse(sess)) detachedSessions.push(sess);
-    else disposeSession(sess);
-  }
+  // 保留旧 sess 引用：构建成功后才 dispose 旧的；构建失败时旧 sess 仍完好可用（不会变成僵尸）
+  const oldSess = sess;
   const c = await loadCore();
-  const config = effectiveConfig(c.config.loadConfig());
+  const config = effectiveConfig(c.config.loadConfig(), cwd); // 按项目取连接：每个项目用自己存的模型，互不串
+  dbgLog("[buildSession] baseUrl=" + config.baseUrl + " model=" + config.model + " isLocal=" + conn.isLocalModel(config.baseUrl) + " => loopGuard=" + conn.isLocalModel(config.baseUrl));
   const llm = new c.llm.LLM(config);
   const project = await c.project.loadProjectConfig(cwd);
   const memory = await c.memory.loadMemory(memoryFileFor(cwd));
@@ -652,21 +484,26 @@ async function buildSession(cwd) {
   ctx.background = new c.background.BackgroundManager(sbProfile);    // 后台进程：dev server 等长驻任务
   ctx.confineWrites = store.settings.confineWrites !== false; // 写入保护：默认开，限制写在项目目录内
   const registry = new c.registry.ToolRegistry(ctx);
-  for (const t of browserToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } // 内置浏览器工具
-  if (store.settings.computerUse) { for (const t of computerToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } } // 电脑操控只读（设置开关控制）
-  if (store.settings.computerControl) { for (const t of computerControlToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } } // 模拟点击/键入（默认关，每次审批）
+  for (const t of tools.browserToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } // 内置浏览器工具
+  if (store.settings.computerUse) { for (const t of tools.computerToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } } // 电脑操控只读（设置开关控制）
+  if (store.settings.computerControl) { for (const t of tools.computerControlToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } } // 模拟点击/键入（默认关，每次审批）
   for (const t of githubToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } // GitHub 只读三件套（无 Token 也可用）
   if (store.githubTokenEnc) { for (const t of githubWriteToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } } // GitHub 建仓/上传（连了 Token 才有）
   const subAgents = agentDefs.map((d) => ({ name: d.name, description: d.description }));
   const hooks = await c.hooks.loadHooks(cwd); // 工具执行前后自动运行命令
   const perms = await c.permissions.loadPermissions(cwd); // 细粒度 allow/deny 规则
-  const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, goal: store.goals[cwd] || "", userSystemPrompt: composeUserPrompt(), subAgents, hooks, checkPermission: (t, a) => perms.check(t, a), maxLoops: store.settings.maxLoops || 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: ctxWin, verifyLoop: store.settings.verifyLoop !== false, mutatingTools: CONTROL_TOOLS, autoMemory: c.autoMemory.createAutoMemory(llm, true, () => memoryFileFor(cwd), strongLLMForMemory) });
+  const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, goal: store.goals[cwd] || "", userSystemPrompt: composeUserPrompt(), subAgents, hooks, checkPermission: (t, a) => perms.check(t, a), maxLoops: store.settings.maxLoops || 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: ctxWin, verifyLoop: store.settings.verifyLoop !== false, mutatingTools: CONTROL_TOOLS, loopGuard: conn.isLocalModel(config.baseUrl), autoMemory: c.autoMemory.createAutoMemory(llm, true, () => memoryFileFor(cwd), strongLLMForMemory) });
   agent.setConfirm(decideApproval);
   const planner = c.runtime.makePlanner(llm, cwd, pc, memory);
   currentSessionId = c.session.newSessionId();
   // 接入 MCP 外部工具（不阻塞会话构建，连上后自动可用）。
-  connectMcpFor(cwd, registry).catch(() => {});
+  connectMcpFor(cwd, registry).catch((e) => logErr("mcpConnect", e));
   try { hooks.lifecycle && hooks.lifecycle("sessionStart", { cwd }).catch(() => {}); } catch (e2) { logErr("main", e2); }
+  // 构建成功：dispose 旧 sess（若正在跑任务则退休，跑完再清理）；失败时旧 sess 仍完好，ensureSession 继续用它
+  if (oldSess) {
+    if (sessInUse(oldSess)) detachedSessions.push(oldSess);
+    else disposeSession(oldSess);
+  }
   // checkpoints 挂在会话对象上（每条用户消息记录文件改动栈深度，一体化回溯用）
   return { agent, planner, config, llm, registry, ctx, perms, checkpoints: [] };
 }
@@ -675,7 +512,7 @@ async function ensureSession() {
   return sess;
 }
 
-ipcMain.handle("get-info", async () => {
+safeHandle("get-info", async () => {
   const s = await ensureSession();
   const safeSettings = Object.assign({}, store.settings); delete safeSettings.apiKey; delete safeSettings.apiKeyEnc;
   return {
@@ -685,7 +522,7 @@ ipcMain.handle("get-info", async () => {
   };
 });
 
-ipcMain.handle("select-folder", async () => {
+safeHandle("select-folder", async () => {
   const r = await dialog.showOpenDialog(win, { properties: ["openDirectory"] });
   if (r.canceled || !r.filePaths[0]) return null;
   currentCwd = r.filePaths[0];
@@ -695,16 +532,39 @@ ipcMain.handle("select-folder", async () => {
   return { cwd: currentCwd, model: sess.config.model, projects: store.recentProjects };
 });
 
-ipcMain.handle("open-project", async (_e, dir) => {
+safeHandle("open-project", async (_e, dir) => {
   if (!dir || !fs.existsSync(dir)) return null;
+  dbgLog(`[open-project] ▶ 收到切换请求 dir=${dir}`);
+  const prevCwd = currentCwd;
+  const prevLastCwd = store.settings.lastCwd;
+  const prevModel = store.settings.model;
+  const prevBaseUrl = store.settings.baseUrl;
+  const prevApiKeyEnc = store.settings.apiKeyEnc;
   currentCwd = dir;
   recordProject(dir);
+  applyProjectConn(dir); // 恢复这个项目专属的模型/连接（界面模型选择器显示的是它自己的）
   store.settings.lastCwd = dir; saveStore();
-  sess = await buildSession(dir);
+  try {
+    sess = await buildSession(dir);
+  } catch (e) {
+    // buildSession 失败时回滚全局状态：否则 currentCwd/store 已指向新项目，
+    // 但 sess 仍是旧项目的会话，后续所有操作都会用错误的 cwd/会话组合。
+    logErr("open-project:buildSession", e);
+    currentCwd = prevCwd;
+    store.settings.lastCwd = prevLastCwd;
+    store.settings.model = prevModel;
+    store.settings.baseUrl = prevBaseUrl;
+    store.settings.apiKeyEnc = prevApiKeyEnc;
+    saveStore();
+    // 旧会话可能已被 disposeSession 释放，重建一个保底
+    if (!sess) { try { sess = await buildSession(prevCwd); } catch (e2) { logErr("open-project:rollback", e2); } }
+    throw e; // 向上抛，safeHandle 会包成 { ok: false, error }
+  }
+  dbgLog(`[open-project] ✓ 完成 cwd=${dir} 返回 model=${sess.config.model}`);
   return { cwd: dir, model: sess.config.model, projects: store.recentProjects };
 });
 
-ipcMain.handle("list-projects", async () => store.recentProjects);
+safeHandle("list-projects", async () => store.recentProjects);
 // 记忆范围：默认全局共享（~/.agent/memory.md，跨项目串联）；开「项目独立记忆」后，
 // 当前项目用自己的记忆文件（~/.agent/proj-memory/<项目名+短哈希>.md），A、B 项目互不干扰。
 function memoryFileFor(cwd) {
@@ -714,9 +574,9 @@ function memoryFileFor(cwd) {
   const key = (path.basename(dir) || "proj").replace(/[^\w一-龥-]/g, "") + "-" + (h >>> 0).toString(36);
   return path.join(os.homedir(), ".agent", "proj-memory", key + ".md");
 }
-ipcMain.handle("get-memory", async () => { const c = await loadCore(); try { return await c.memory.loadMemory(memoryFileFor(currentCwd)); } catch { return ""; } });
+safeHandle("get-memory", async () => { const c = await loadCore(); try { return await c.memory.loadMemory(memoryFileFor(currentCwd)); } catch { return ""; } });
 // 快捷记忆（# 开头的消息）：追加一条到长期记忆文件 + 当前会话立即生效。
-ipcMain.handle("add-memory", async (_e, note) => {
+safeHandle("add-memory", async (_e, note) => {
   const c = await loadCore();
   const t = String(note || "").trim();
   if (!t) return false;
@@ -724,56 +584,49 @@ ipcMain.handle("add-memory", async (_e, note) => {
   if (sess && sess.agent && typeof sess.agent.addMemory === "function") sess.agent.addMemory(t);
   return true;
 });
-ipcMain.handle("set-memory", async (_e, text) => {
+safeHandle("set-memory", async (_e, text) => {
   const c = await loadCore();
   try { const p = c.memory.memoryPath(memoryFileFor(currentCwd)); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, String(text || ""), "utf8"); }
   catch { return false; }
   if (sess && sess.agent && typeof sess.agent.setMemory === "function") sess.agent.setMemory(String(text || ""));
   return true;
 });
-ipcMain.handle("compact-context", async (_e, instruction) => {
+safeHandle("compact-context", async (_e, instruction) => {
   const s = await ensureSession();
   const r = await s.agent.compact(typeof instruction === "string" ? instruction : undefined);
   return { before: r.before, after: r.after, contextChars: s.agent.contextChars, contextBudget: s.agent.contextBudget };
 });
-ipcMain.handle("get-status", async () => {
+safeHandle("get-status", async () => {
   const s = await ensureSession();
-  const base = (s.config.baseUrl || "").replace(/\/$/, "");
-  let connected = false, modelCount = 0;
-  try {
-    const headers = {}; if (s.config.apiKey) headers.authorization = "Bearer " + s.config.apiKey;
-    const ctrl = new AbortController(); const to = setTimeout(() => ctrl.abort(), 3000);
-    const r = await fetch(base + "/models", { headers, signal: ctrl.signal }); clearTimeout(to);
-    if (r.ok) { connected = true; const j = await r.json(); modelCount = ((j.data || j.models || []) || []).length; }
-  } catch (e2) { logErr("main", e2); }
+  const tc = await testConnection(s.config.baseUrl, s.config.apiKey);
   return {
     model: s.config.model, baseUrl: s.config.baseUrl, cwd: currentCwd, version: app.getVersion(),
     contextChars: s.agent.contextChars, contextBudget: s.agent.contextBudget,
-    contextTokens: s.agent.contextTokens, contextWindow: s.agent.contextWindow, connected, modelCount,
+    contextTokens: s.agent.contextTokens, contextWindow: s.agent.contextWindow, connected: tc.connected, modelCount: tc.modelCount,
   };
 });
-ipcMain.handle("get-goal", async () => store.goals[currentCwd] || "");
-ipcMain.handle("set-goal", async (_e, goal) => {
+safeHandle("get-goal", async () => store.goals[currentCwd] || "");
+safeHandle("set-goal", async (_e, goal) => {
   const g = String(goal || "").trim();
   if (g) store.goals[currentCwd] = g; else delete store.goals[currentCwd];
   saveStore();
   if (sess && sess.agent) sess.agent.setGoal(g);
   return g;
 });
-ipcMain.handle("list-sessions", async () => { const c = await loadCore(); return c.session.listSessions(currentCwd); });
-ipcMain.handle("search-sessions", async (_e, query) => {
+safeHandle("list-sessions", async () => { const c = await loadCore(); return c.session.listSessions(currentCwd); });
+safeHandle("search-sessions", async (_e, query) => {
   const c = await loadCore();
   try { return await c.session.searchSessions(currentCwd, String(query || "")); } catch { return []; }
 });
-ipcMain.handle("rename-session", async (_e, id, title) => {
+safeHandle("rename-session", async (_e, id, title) => {
   const c = await loadCore();
   try { return await c.session.renameSession(currentCwd, id, String(title || "")); } catch { return false; }
 });
-ipcMain.handle("delete-session", async (_e, id) => {
+safeHandle("delete-session", async (_e, id) => {
   const c = await loadCore();
   try { return await c.session.deleteSession(currentCwd, id); } catch { return false; }
 });
-ipcMain.handle("fork-session", async (_e, id) => {
+safeHandle("fork-session", async (_e, id) => {
   const c = await loadCore();
   try {
     const src = await c.session.loadSession(currentCwd, id);
@@ -784,7 +637,7 @@ ipcMain.handle("fork-session", async (_e, id) => {
   } catch { return null; }
 });
 
-ipcMain.handle("resume-session", async (_e, id) => {
+safeHandle("resume-session", async (_e, id) => {
   const c = await loadCore();
   const saved = await c.session.loadSession(currentCwd, id);
   if (!saved) return null;
@@ -796,7 +649,7 @@ ipcMain.handle("resume-session", async (_e, id) => {
   return { id: saved.id, title: saved.title, history: saved.history };
 });
 
-ipcMain.handle("new-session", async () => {
+safeHandle("new-session", async () => {
   const c = await loadCore();
   const s = runs.size > 0 ? (sess = await buildSession(currentCwd)) : await ensureSession();
   s.agent.clearHistory();
@@ -805,10 +658,31 @@ ipcMain.handle("new-session", async () => {
   return { id: currentSessionId };
 });
 
-ipcMain.handle("get-settings", async () => store.settings);
-ipcMain.handle("set-settings", async (_e, patch) => {
-  Object.assign(store.settings, patch || {});
+safeHandle("get-settings", async () => {
+  // 脱敏：复制后删除 apiKey / apiKeyEnc，避免渲染层拿到明文密钥（与 get-info 一致）
+  const s = Object.assign({}, store.settings);
+  delete s.apiKey;
+  delete s.apiKeyEnc;
+  return s;
+});
+safeHandle("set-settings", async (_e, patch) => {
+  // 白名单：只接受这些已知字段，防止渲染层注入非法键
+  const ALLOWED = new Set([
+    "model", "baseUrl", "apiKey", "apiKeyEnc", "permMode", "workMode", "theme",
+    "customInstructions", "persona", "confineWrites", "contextBudget", "maxLoops",
+    "contextWindow", "verifyLoop", "computerUse", "computerControl", "sandboxCmd",
+    "perProjectMemory", "autoPlan", "apiPolishUi", "modelMode", "reviewerProfile",
+    "reviewerMaxCycles", "autoEscalate", "reviewCycles",
+  ]);
+  const safe = {};
+  for (const k of Object.keys(patch || {})) { if (ALLOWED.has(k)) safe[k] = patch[k]; }
+  Object.assign(store.settings, safe);
   if (store.settings.permMode) permMode = store.settings.permMode;
+  // 模型/连接字段一旦被改：必须同步到「本项目专属连接」，否则切到别的项目再切回来时这些改动会丢
+  // （其他项目用 applyProjectConn 恢复时会覆盖 store.settings，没 snapshot 的改动就丢了 → 模型串扰）。
+  if (patch && ("model" in patch || "baseUrl" in patch || "apiKey" in patch || "apiKeyEnc" in patch)) {
+    snapshotProjectConn(currentCwd);
+  }
   saveStore();
   // 自定义指令 / 个性化改动：热更新当前会话，无需重建、不丢历史。
   if (patch && (("customInstructions" in patch) || ("persona" in patch)) && sess && sess.agent) {
@@ -817,8 +691,8 @@ ipcMain.handle("set-settings", async (_e, patch) => {
   // 写入保护：热更新工具上下文，立即生效。
   if (patch && ("confineWrites" in patch) && sess && sess.ctx) sess.ctx.confineWrites = !!patch.confineWrites;
   // 桌面工具开关：热插拔工具（不重建会话、不丢历史）。
-  if (patch && ("computerUse" in patch)) hotSwapTools(computerToolDefs(), !!store.settings.computerUse);
-  if (patch && ("computerControl" in patch)) hotSwapTools(computerControlToolDefs(), !!store.settings.computerControl);
+  if (patch && ("computerUse" in patch)) hotSwapTools(tools.computerToolDefs(), !!store.settings.computerUse);
+  if (patch && ("computerControl" in patch)) hotSwapTools(tools.computerControlToolDefs(), !!store.settings.computerControl);
   // 记忆范围切换：把对应文件的记忆热载进当前会话（不重建、不丢历史）。
   if (patch && ("perProjectMemory" in patch) && sess && sess.agent) {
     try { const c = await loadCore(); const m = await c.memory.loadMemory(memoryFileFor(currentCwd)); sess.agent.setMemory(m); } catch (e) { logErr("main", e); }
@@ -834,7 +708,7 @@ function hotSwapTools(defs, on) {
   }
 }
 
-ipcMain.handle("list-skills", async () => {
+safeHandle("list-skills", async () => {
   const c = await loadCore();
   try {
     const dirs = [SKILLS_DIR, path.join(currentCwd, "skills")];
@@ -843,7 +717,7 @@ ipcMain.handle("list-skills", async () => {
   } catch { return []; }
 });
 
-ipcMain.handle("list-models", async () => {
+safeHandle("list-models", async () => {
   const s = await ensureSession();
   const base = (s.config.baseUrl || "").replace(/\/$/, "");
   const cur = s.config.model;
@@ -860,43 +734,25 @@ ipcMain.handle("list-models", async () => {
   return { current: cur, models: [cur] };
 });
 
-ipcMain.handle("set-connection", async (_e, conn) => {
+safeHandle("set-connection", async (_e, conn) => {
   if (conn && "baseUrl" in conn) store.settings.baseUrl = String(conn.baseUrl || "").trim();
   if (conn && conn.clearApiKey) setApiKey("");
   else if (conn && "apiKey" in conn && String(conn.apiKey || "").trim()) setApiKey(conn.apiKey); // 留空 = 保持已存密钥不变
   if (conn && "contextWindow" in conn) { const n = parseInt(conn.contextWindow, 10); store.settings.contextWindow = Number.isFinite(n) && n > 0 ? n : 0; }
+  snapshotProjectConn(currentCwd); // 记成本项目专属连接
   saveStore();
   sess = await buildSession(currentCwd);
   // 测试连接
-  const base = (sess.config.baseUrl || "").replace(/\/$/, "");
-  let connected = false, modelCount = 0;
-  try {
-    const headers = {}; if (sess.config.apiKey) headers.authorization = "Bearer " + sess.config.apiKey;
-    const ctrl = new AbortController(); const to = setTimeout(() => ctrl.abort(), 4000);
-    const r = await fetch(base + "/models", { headers, signal: ctrl.signal }); clearTimeout(to);
-    if (r.ok) { connected = true; const j = await r.json(); modelCount = ((j.data || j.models || []) || []).length; }
-  } catch (e2) { logErr("main", e2); }
-  return { connected, modelCount, baseUrl: sess.config.baseUrl, model: sess.config.model };
+  const tc = await testConnection(sess.config.baseUrl, sess.config.apiKey);
+  return { connected: tc.connected, modelCount: tc.modelCount, baseUrl: sess.config.baseUrl, model: sess.config.model };
 });
 // ── 连接档案（本地/API 一键切换）──────────────────────────────
 // 每个档案存 {id,name,baseUrl,model,keyEnc}；密钥用 safeStorage 加密，返回给界面时抹掉。
-function profilesForUi() {
-  return (store.connProfiles || []).map((p) => ({ id: p.id, name: p.name, baseUrl: p.baseUrl, model: p.model, hasKey: !!p.keyEnc }));
-}
-function encKey(v) {
-  const val = String(v || "").trim();
-  if (!val) return "";
-  try { if (safeStorage.isEncryptionAvailable()) return safeStorage.encryptString(val).toString("base64"); } catch (e) { logErr("encKey", e); }
-  return "plain:" + val; // 钥匙串不可用时退回明文（靠 desktop.json 的 600 权限兜底）
-}
-function decKey(enc) {
-  if (!enc) return "";
-  if (enc.startsWith("plain:")) return enc.slice(6);
-  try { if (safeStorage.isEncryptionAvailable()) return safeStorage.decryptString(Buffer.from(enc, "base64")); } catch (e) { logErr("decKey", e); }
-  return "";
-}
-ipcMain.handle("list-conn-profiles", () => ({ profiles: profilesForUi(), currentBaseUrl: store.settings.baseUrl || "", currentModel: store.settings.model || "" }));
-ipcMain.handle("save-conn-profile", (_e, prof) => {
+function profilesForUi() { return conn.profilesForUi(); }
+function encKey(v) { return conn.encKey(v); }
+function decKey(enc) { return conn.decKey(enc); }
+safeHandle("list-conn-profiles", () => ({ profiles: profilesForUi(), currentBaseUrl: store.settings.baseUrl || "", currentModel: store.settings.model || "" }));
+safeHandle("save-conn-profile", (_e, prof) => {
   const name = String((prof && prof.name) || "").trim() || "未命名连接";
   const baseUrl = String((prof && prof.baseUrl) || "").trim();
   const model = String((prof && prof.model) || "").trim();
@@ -907,13 +763,13 @@ ipcMain.handle("save-conn-profile", (_e, prof) => {
   saveStore();
   return { profiles: profilesForUi() };
 });
-ipcMain.handle("delete-conn-profile", (_e, id) => {
+safeHandle("delete-conn-profile", (_e, id) => {
   store.connProfiles = (store.connProfiles || []).filter((p) => p.id !== id);
   saveStore();
   return { profiles: profilesForUi() };
 });
 // 列出某个连接档案服务上的可用模型（带它自己的密钥请求 /models），供「改模型」选择器用。
-ipcMain.handle("list-profile-models", async (_e, id) => {
+safeHandle("list-profile-models", async (_e, id) => {
   const p = (store.connProfiles || []).find((x) => x.id === id);
   if (!p || !p.baseUrl) return { ok: false, error: "档案不存在" };
   try {
@@ -925,7 +781,7 @@ ipcMain.handle("list-profile-models", async (_e, id) => {
     return { ok: models.length > 0, models, error: models.length ? "" : "该服务没有返回模型列表" };
   } catch (e) { logErr("main", e); return { ok: false, error: String((e && e.message) || e) }; }
 });
-ipcMain.handle("set-profile-model", (_e, payload) => {
+safeHandle("set-profile-model", (_e, payload) => {
   const p = (store.connProfiles || []).find((x) => x.id === ((payload && payload.id) || ""));
   if (!p) return { ok: false };
   p.model = String((payload && payload.model) || "").trim();
@@ -952,14 +808,14 @@ function amInstalledSet() {
   try { return new Set(fs.readdirSync(USER_AGENTS_DIR).filter((f) => f.endsWith(".md")).map((f) => f.slice(0, -3))); } catch { return new Set(); }
 }
 // 部门列表（顶层目录里的分组，滤掉脚本/集成等非人格目录）。
-ipcMain.handle("agentmarket-divisions", async () => {
+safeHandle("agentmarket-divisions", async () => {
   try {
     const list = await amFetch("");
     return { ok: true, divisions: (Array.isArray(list) ? list : []).filter((x) => x.type === "dir" && !AGENT_MARKET_SKIP.has(x.name)).map((x) => x.name) };
   } catch (e) { logErr("agentmarket", e); return { ok: false, error: String((e && e.message) || e) }; }
 });
 // 某部门下的智能体清单（文件名 → 可读名；已安装的标出来）。
-ipcMain.handle("agentmarket-list", async (_e, div) => {
+safeHandle("agentmarket-list", async (_e, div) => {
   try {
     const list = await amFetch(String(div || ""));
     const installed = amInstalledSet();
@@ -988,7 +844,7 @@ function sanitizeAgentMd(text) {
   return t.trim() + "\n";
 }
 // 预览：取原文（前若干行给 UI 展示）。
-ipcMain.handle("agentmarket-preview", async (_e, div, file) => {
+safeHandle("agentmarket-preview", async (_e, div, file) => {
   try {
     const j = await amFetch(String(div) + "/" + String(file));
     const text = Buffer.from(String(j.content || ""), "base64").toString("utf8");
@@ -996,7 +852,7 @@ ipcMain.handle("agentmarket-preview", async (_e, div, file) => {
   } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 });
 // 安装：下载该智能体的 .md 存进用户子 Agent 目录 → 立即可用（delegate 派活）。
-ipcMain.handle("agentmarket-install", async (_e, div, file, translate) => {
+safeHandle("agentmarket-install", async (_e, div, file, translate) => {
   try {
     const j = await amFetch(String(div) + "/" + String(file));
     let text = Buffer.from(String(j.content || ""), "base64").toString("utf8");
@@ -1009,7 +865,7 @@ ipcMain.handle("agentmarket-install", async (_e, div, file, translate) => {
     return { ok: true, name: stem };
   } catch (e) { logErr("agentmarket", e); return { ok: false, error: String((e && e.message) || e) }; }
 });
-ipcMain.handle("agentmarket-uninstall", async (_e, stem) => {
+safeHandle("agentmarket-uninstall", async (_e, stem) => {
   try { fs.unlinkSync(path.join(USER_AGENTS_DIR, safeAgentName(stem) + ".md")); } catch (e) { logErr("agentmarket", e); }
   if (!sessInUse(sess)) sess = await buildSession(currentCwd);
   return { ok: true };
@@ -1031,9 +887,9 @@ async function translateToZh(text) {
     catch (e) { logErr("translate", e); }
   }
   try { const s = await ensureSession(); return await tryOne(s.llm); }
-  catch (e) { logErr("translate", e); return t; }
+  catch (e) { logErr("translate: 翻译失败，返回原文", e); return t; }
 }
-ipcMain.handle("agentmarket-translate", async (_e, div, file) => {
+safeHandle("agentmarket-translate", async (_e, div, file) => {
   try {
     const j = await amFetch(String(div) + "/" + String(file));
     const text = Buffer.from(String(j.content || ""), "base64").toString("utf8");
@@ -1041,7 +897,7 @@ ipcMain.handle("agentmarket-translate", async (_e, div, file) => {
   } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 });
 // 一键装「写代码黄金组合」：6 个覆盖写代码全流程的工程专家。可选翻译成中文。
-ipcMain.handle("agentmarket-install-combo", async (_e, translate) => {
+safeHandle("agentmarket-install-combo", async (_e, translate) => {
   const combo = [
     ["engineering", "engineering-backend-architect.md"],
     ["engineering", "engineering-frontend-developer.md"],
@@ -1209,8 +1065,8 @@ function githubWriteToolDefs() {
 }
 
 // 自定义供应商预设：用户可添加更多模型服务地址，持久化，出现在连接页预设区。
-ipcMain.handle("list-provider-presets", () => Array.isArray(store.customPresets) ? store.customPresets : []);
-ipcMain.handle("add-provider-preset", (_e, p) => {
+safeHandle("list-provider-presets", () => Array.isArray(store.customPresets) ? store.customPresets : []);
+safeHandle("add-provider-preset", (_e, p) => {
   const name = String((p && p.name) || "").trim();
   let url = String((p && p.baseUrl) || "").trim();
   if (!name || !url) return { ok: false, error: "名称和地址都要填" };
@@ -1220,20 +1076,20 @@ ipcMain.handle("add-provider-preset", (_e, p) => {
   saveStore();
   return { ok: true, presets: store.customPresets };
 });
-ipcMain.handle("delete-provider-preset", (_e, name) => {
+safeHandle("delete-provider-preset", (_e, name) => {
   store.customPresets = (store.customPresets || []).filter((x) => x.name !== name);
   saveStore();
   return { ok: true, presets: store.customPresets };
 });
 
-ipcMain.handle("set-github-token", (_e, tok) => {
+safeHandle("set-github-token", (_e, tok) => {
   const t = String(tok || "").trim();
   store.githubTokenEnc = t ? encKey(t) : "";
   saveStore();
   hotSwapTools(githubWriteToolDefs(), !!t); // 连了 Token 才有建仓/上传工具
   return { ok: true, saved: !!t };
 });
-ipcMain.handle("get-github-status", async () => {
+safeHandle("get-github-status", async () => {
   const tok = ghToken();
   if (!tok) return { connected: false, saved: false };
   try {
@@ -1242,20 +1098,20 @@ ipcMain.handle("get-github-status", async () => {
   } catch (e) { return { connected: false, saved: true, error: String((e && e.message) || e) }; }
 });
 // GitHub 界面操作：列仓库 / 新建 / 改公开私有 / 上传当前项目（都需 repo 权限 Token）。
-ipcMain.handle("github-list-repos", async () => {
+safeHandle("github-list-repos", async () => {
   if (!ghToken()) return { ok: false, error: "未连接 Token" };
   try {
     const j = await ghApi("/user/repos", { per_page: 100, sort: "updated", affiliation: "owner" });
     return { ok: true, repos: (Array.isArray(j) ? j : []).map((r) => ({ name: r.name, full: r.full_name, private: !!r.private, url: r.html_url, pushedAt: String(r.pushed_at || "").slice(0, 10) })) };
   } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 });
-ipcMain.handle("github-create-repo", async (_e, payload) => {
+safeHandle("github-create-repo", async (_e, payload) => {
   try {
     const info = await ghCreateRepo(String((payload && payload.name) || "").trim(), payload && payload.private, (payload && payload.description) || "");
     return { ok: true, url: info.html_url, name: info.name, private: !!info.private };
   } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 });
-ipcMain.handle("github-set-visibility", async (_e, full, priv) => {
+safeHandle("github-set-visibility", async (_e, full, priv) => {
   const tok = ghToken();
   if (!tok) return { ok: false, error: "未连接 Token" };
   try {
@@ -1268,14 +1124,14 @@ ipcMain.handle("github-set-visibility", async (_e, full, priv) => {
     return { ok: true, private: !!priv };
   } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 });
-ipcMain.handle("github-push-current", async (_e, name, priv, message) => {
+safeHandle("github-push-current", async (_e, name, priv, message) => {
   try {
     const info = await ghPushDir(currentCwd, String(name || "").trim() || path.basename(currentCwd), priv, message);
     return { ok: true, url: info.html_url };
   } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 });
 // 工具清单（实时）：把当前会话真实注册的全部工具（内置+GitHub+电脑操控+MCP）连同说明返回给工具中心页。
-ipcMain.handle("list-tools", async () => {
+safeHandle("list-tools", async () => {
   try {
     const s = await ensureSession();
     const decls = (s.registry && s.registry.declarations) || [];
@@ -1288,8 +1144,8 @@ function gitSync(dir, args) {
   const { execFileSync } = require("child_process");
   return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
 }
-ipcMain.handle("list-worktrees", () => store.worktrees || []);
-ipcMain.handle("create-worktree", async (_e, parentDir) => {
+safeHandle("list-worktrees", () => store.worktrees || []);
+safeHandle("create-worktree", async (_e, parentDir) => {
   try {
     const parent = String(parentDir || currentCwd);
     try { gitSync(parent, ["rev-parse", "--git-dir"]); }
@@ -1310,12 +1166,23 @@ ipcMain.handle("create-worktree", async (_e, parentDir) => {
     gitSync(parent, ["worktree", "add", "-b", branch, dir]);
     store.worktrees = Array.isArray(store.worktrees) ? store.worktrees : [];
     store.worktrees.push({ dir, parent, branch, name });
+    const prevCwd = currentCwd;
+    const prevLastCwd = store.settings.lastCwd;
     currentCwd = dir; recordProject(dir); store.settings.lastCwd = dir; saveStore();
-    sess = await buildSession(dir);
+    try {
+      sess = await buildSession(dir);
+    } catch (e2) {
+      // buildSession 失败：回滚 currentCwd，否则全局指向新项目但会话仍是旧的
+      logErr("create-worktree:buildSession", e2);
+      currentCwd = prevCwd;
+      store.settings.lastCwd = prevLastCwd;
+      saveStore();
+      throw e2;
+    }
     return { ok: true, cwd: dir, model: sess.config.model, projects: store.recentProjects, worktrees: store.worktrees };
   } catch (e) { logErr("worktree", e); return { ok: false, error: String((e && e.message) || e) }; }
 });
-ipcMain.handle("merge-worktree", async (_e, dir) => {
+safeHandle("merge-worktree", async (_e, dir) => {
   const w = (store.worktrees || []).find((x) => x.dir === dir);
   if (!w) return { ok: false, error: "这个项目不是隔离副本" };
   try {
@@ -1331,11 +1198,21 @@ ipcMain.handle("merge-worktree", async (_e, dir) => {
   try { gitSync(w.parent, ["branch", "-D", w.branch]); } catch (e5) { logErr("worktree", e5); }
   store.worktrees = store.worktrees.filter((x) => x.dir !== dir);
   store.recentProjects = (store.recentProjects || []).filter((p) => p.path !== dir);
+  const prevCwd = currentCwd;
+  const prevLastCwd = store.settings.lastCwd;
   currentCwd = w.parent; store.settings.lastCwd = w.parent; saveStore();
-  sess = await buildSession(w.parent);
+  try {
+    sess = await buildSession(w.parent);
+  } catch (e6) {
+    logErr("merge-worktree:buildSession", e6);
+    currentCwd = prevCwd;
+    store.settings.lastCwd = prevLastCwd;
+    saveStore();
+    throw e6;
+  }
   return { ok: true, cwd: w.parent, model: sess.config.model, projects: store.recentProjects, worktrees: store.worktrees };
 });
-ipcMain.handle("discard-worktree", async (_e, dir) => {
+safeHandle("discard-worktree", async (_e, dir) => {
   const w = (store.worktrees || []).find((x) => x.dir === dir);
   if (!w) return { ok: false, error: "这个项目不是隔离副本" };
   try { gitSync(w.parent, ["worktree", "remove", "--force", w.dir]); } catch (e) { logErr("worktree", e); }
@@ -1343,13 +1220,27 @@ ipcMain.handle("discard-worktree", async (_e, dir) => {
   store.worktrees = store.worktrees.filter((x) => x.dir !== dir);
   store.recentProjects = (store.recentProjects || []).filter((p) => p.path !== dir);
   let switched = false;
-  if (currentCwd === dir) { currentCwd = w.parent; store.settings.lastCwd = w.parent; sess = await buildSession(w.parent); switched = true; }
+  if (currentCwd === dir) {
+    const prevCwd = currentCwd;
+    const prevLastCwd = store.settings.lastCwd;
+    currentCwd = w.parent; store.settings.lastCwd = w.parent;
+    try {
+      sess = await buildSession(w.parent);
+      switched = true;
+    } catch (e2) {
+      logErr("discard-worktree:buildSession", e2);
+      currentCwd = prevCwd;
+      store.settings.lastCwd = prevLastCwd;
+      saveStore();
+      throw e2;
+    }
+  }
   saveStore();
   return { ok: true, cwd: currentCwd, projects: store.recentProjects, worktrees: store.worktrees, switched };
 });
 
 // ── 人工触发审查：用审查模型（没配则用当前模型）读工作区 diff 找问题 ───
-ipcMain.handle("review-now", async () => {
+safeHandle("review-now", async () => {
   try {
     const diff = await workingDiff(currentCwd);
     if (!diff || !diff.trim()) return { ok: false, error: "当前工作区没有未提交的改动（git diff 为空）" };
@@ -1362,7 +1253,7 @@ ipcMain.handle("review-now", async () => {
   } catch (e) { logErr("review", e); return { ok: false, error: String((e && e.message) || e) }; }
 });
 // 测试审查模型连接：给审查档案发一个真实的最小请求，当场返回成功/确切错误/耗时，让用户能亲眼看到 DeepSeek 到底接没接上。
-ipcMain.handle("test-reviewer", async () => {
+safeHandle("test-reviewer", async () => {
   if (!store.settings.reviewerProfile) return { ok: false, error: "还没选审查模型（连接页 → 模型模式里选一个 API 连接）" };
   let r = null;
   try { r = await buildProfileLLM(store.settings.reviewerProfile); } catch (e) { return { ok: false, error: "构建连接失败：" + String((e && e.message) || e) }; }
@@ -1381,25 +1272,19 @@ ipcMain.handle("test-reviewer", async () => {
     return { ok: false, error: m, kind, ms: Date.now() - t0 };
   }
 });
-ipcMain.handle("switch-conn-profile", async (_e, id) => {
+safeHandle("switch-conn-profile", async (_e, id) => {
   const p = (store.connProfiles || []).find((x) => x.id === id);
   if (!p) return { ok: false };
   store.settings.baseUrl = p.baseUrl || "";
   if (p.model) store.settings.model = p.model;
   setApiKey(decKey(p.keyEnc));           // 把档案密钥设为当前密钥
   store.settings.contextWindow = 0;      // 换服务后重新自动检测上下文窗口
+  snapshotProjectConn(currentCwd);       // 记成「本项目专属模型」——换项目/别项目跑任务时互不串
   saveStore();
   sess = await buildSession(currentCwd);
   // 测试连接
-  const base = (sess.config.baseUrl || "").replace(/\/$/, "");
-  let connected = false, modelCount = 0;
-  try {
-    const headers = {}; if (sess.config.apiKey) headers.authorization = "Bearer " + sess.config.apiKey;
-    const ctrl = new AbortController(); const to = setTimeout(() => ctrl.abort(), 4000);
-    const r = await fetch(base + "/models", { headers, signal: ctrl.signal }); clearTimeout(to);
-    if (r.ok) { connected = true; const j = await r.json(); modelCount = ((j.data || j.models || []) || []).length; }
-  } catch (e2) { logErr("main", e2); }
-  return { ok: true, connected, modelCount, baseUrl: sess.config.baseUrl, model: sess.config.model };
+  const tc = await testConnection(sess.config.baseUrl, sess.config.apiKey);
+  return { ok: true, connected: tc.connected, modelCount: tc.modelCount, baseUrl: sess.config.baseUrl, model: sess.config.model };
 });
 
 // ── 双模型（本地主力 + API 审查/接手）─────────────────────────
@@ -1436,7 +1321,7 @@ async function buildEphemeralSession(profileId, cwd) {
   ctx.background = new c.background.BackgroundManager(sbProfile2);
   ctx.confineWrites = store.settings.confineWrites !== false;
   const registry = new c.registry.ToolRegistry(ctx);
-  for (const t of browserToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } }
+  for (const t of tools.browserToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } }
   for (const t of githubToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } }
   if (store.githubTokenEnc) { for (const t of githubWriteToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } }
   const subAgents = agentDefs.map((d) => ({ name: d.name, description: d.description }));
@@ -1518,7 +1403,14 @@ async function runBlueprint(planner, task, projectCtx) {
 }
 function blueprintPath(cwd) { return path.join(cwd, "docs", ".mofan-blueprint.md"); }
 function readBlueprint(cwd) { try { return fs.readFileSync(blueprintPath(cwd), "utf8"); } catch { return ""; } }
-function saveBlueprint(cwd, text) { try { fs.mkdirSync(path.dirname(blueprintPath(cwd)), { recursive: true }); fs.writeFileSync(blueprintPath(cwd), text, "utf8"); } catch (e) { logErr("plan", e); } }
+function saveBlueprint(cwd, text) {
+  try {
+    const fileCount = bpUtils.countProjectFiles(cwd);
+    const meta = "\n\n<!-- mofan-blueprint-meta: " + fileCount + " -->";
+    fs.mkdirSync(path.dirname(blueprintPath(cwd)), { recursive: true });
+    fs.writeFileSync(blueprintPath(cwd), text + meta, "utf8");
+  } catch (e) { logErr("plan", e); }
+}
 // 取项目现状摘要（目录树前若干行 + 有无 package.json 等），给定方案当上下文。
 function projectSnapshot(cwd) {
   const { execFileSync } = require("child_process");
@@ -1543,7 +1435,7 @@ async function runReview(reviewer, userReq, diff, blueprint) {
     return { pass, text };
   } catch (e) { logErr("review", e); return { pass: true, skipped: true, text: String((e && e.message) || e) }; }
 }
-ipcMain.handle("get-model-mode", () => ({
+safeHandle("get-model-mode", () => ({
   mode: store.settings.modelMode || "single",
   reviewerProfile: store.settings.reviewerProfile || "",
   reviewCycles: store.settings.reviewCycles || 2,
@@ -1552,7 +1444,7 @@ ipcMain.handle("get-model-mode", () => ({
   apiPolishUi: !!store.settings.apiPolishUi,
   profiles: profilesForUi(),
 }));
-ipcMain.handle("set-model-mode", (_e, patch) => {
+safeHandle("set-model-mode", (_e, patch) => {
   if (patch && "mode" in patch) store.settings.modelMode = patch.mode === "auto" ? "auto" : "single";
   if (patch && "reviewerProfile" in patch) store.settings.reviewerProfile = String(patch.reviewerProfile || "");
   if (patch && "reviewCycles" in patch) { const n = parseInt(patch.reviewCycles, 10); store.settings.reviewCycles = Number.isFinite(n) && n > 0 ? Math.min(5, n) : 2; }
@@ -1564,10 +1456,10 @@ ipcMain.handle("set-model-mode", (_e, patch) => {
 });
 
 // ── 全自动开发（autodev）：模板 / 需求访谈出题 / 一键建项目 ─────
-ipcMain.handle("autodev-meta", () => {
+safeHandle("autodev-meta", () => {
   try { return require("./autodev.js").TEMPLATES; } catch (e) { logErr("autodev", e); return []; }
 });
-ipcMain.handle("autodev-questions", async (_e, payload) => {
+safeHandle("autodev-questions", async (_e, payload) => {
   const ad = require("./autodev.js");
   const idea = String((payload && payload.idea) || "").trim();
   const tpl = ad.TEMPLATES.find((t) => t.id === ((payload && payload.type) || "auto"));
@@ -1599,7 +1491,7 @@ ipcMain.handle("autodev-questions", async (_e, payload) => {
     return { ok: true, questions: ad.FALLBACK_QUESTIONS, by: "", fallback: true };
   }
 });
-ipcMain.handle("create-project-dir", async (_e, name) => {
+safeHandle("create-project-dir", async (_e, name) => {
   try {
     const safe = String(name || "新项目").trim().replace(/[\/\\:*?"<>|.]/g, "-").slice(0, 40) || "新项目";
     const base = path.join(app.getPath("documents"), "Agent项目");
@@ -1607,16 +1499,28 @@ ipcMain.handle("create-project-dir", async (_e, name) => {
     let dir = path.join(base, safe), n = 2;
     while (fs.existsSync(dir)) dir = path.join(base, safe + "-" + n++);
     fs.mkdirSync(dir);
+    const prevCwd = currentCwd;
+    const prevLastCwd = store.settings.lastCwd;
     currentCwd = dir; recordProject(dir); store.settings.lastCwd = dir; saveStore();
-    sess = await buildSession(dir);
+    try {
+      sess = await buildSession(dir);
+    } catch (e2) {
+      logErr("create-project-dir:buildSession", e2);
+      currentCwd = prevCwd;
+      store.settings.lastCwd = prevLastCwd;
+      saveStore();
+      throw e2;
+    }
     return { cwd: dir, model: sess.config.model, projects: store.recentProjects };
   } catch (e) { logErr("autodev", e); return null; }
 });
 
-ipcMain.handle("set-model", async (_e, model) => {
+safeHandle("set-model", async (_e, model) => {
   if (!model) return null;
-  store.settings.model = model; saveStore();
+  dbgLog(`[set-model] ▶ 收到设模型请求 model=${model} cwd=${currentCwd}`);
+  store.settings.model = model; snapshotProjectConn(currentCwd); saveStore();
   sess = await buildSession(currentCwd);
+  dbgLog(`[set-model] ✓ 完成 cwd=${currentCwd} 最终 model=${sess.config.model}`);
   return { model: sess.config.model };
 });
 
@@ -1639,26 +1543,17 @@ async function applySkill(prompt, explicitSkill) {
 }
 
 // ── 定时任务调度器 ───────────────────────────────────────
-function computeNextRun(sched, fromMs) {
-  const from = fromMs || Date.now();
-  if (!sched) return from + 3600000;
-  if (sched.type === "interval") return from + Math.max(1, Number(sched.minutes) || 60) * 60000;
-  if (sched.type === "once") { const t = new Date(sched.at).getTime(); return Number.isFinite(t) ? t : from + 60000; }
-  if (sched.type === "daily") {
-    const [h, m] = String(sched.time || "09:00").split(":").map(Number);
-    const d = new Date(from); d.setHours(h || 0, m || 0, 0, 0);
-    if (d.getTime() <= from) d.setDate(d.getDate() + 1);
-    return d.getTime();
-  }
-  return from + 3600000;
-}
-
 let schedRunning = false;
+let schedAbort = null; // { controller, taskId } 当前正在跑的定时任务；中断时用它 abort
 async function runScheduledTask(task) {
-  if (schedRunning) return;
+  if (schedRunning) { dbgLog("[sched] 已有任务在跑，跳过本次触发 id=" + task.id); return; }
+  dbgLog("[sched] ▶ 任务开始 id=" + task.id + " prompt=" + (task.prompt || "").slice(0, 60));
   schedRunning = true;
   const startedAt = Date.now();
+  const abort = new AbortController();
+  schedAbort = { controller: abort, taskId: task.id };
   win?.webContents.send("scheduled-status", { id: task.id, running: true });
+  let schedCtx = null; // 本任务自己构建的 ctx，结束后要释放 shell/background
   try {
     const c = await loadCore();
     const config = effectiveConfig(c.config.loadConfig());
@@ -1667,12 +1562,30 @@ async function runScheduledTask(task) {
     const project = await c.project.loadProjectConfig(cwd);
     const memory = await c.memory.loadMemory(memoryFileFor(cwd));
     const pc = project ? project.content : undefined;
-    const ctx = c.runtime.buildToolContext(llm, cwd, pc);
+    const agentDefs = await loadAgentDefs(cwd);
+    const ctxWin = await effectiveContextWindow(config);
+    // 之前只传 (llm, cwd, pc) 三个参数，导致 ctx 缺 shell/background/agentDefs 等。
+    // 这会让 executeCommand 每次启新 shell（cd/env 不保留）、bgStart 工具调用直接报错、
+    // delegate（子 Agent）找不到定义、contextWindow/Budget 不生效。
+    const ctx = c.runtime.buildToolContext(llm, cwd, pc, agentDefs, { contextWindow: ctxWin, contextBudget: store.settings.contextBudget || 300000 });
+    schedCtx = ctx;
+    const sbProfile = sandboxProfileFor(c, cwd);
+    ctx.shell = new c.shell.ShellSession(cwd, sbProfile);
+    ctx.background = new c.background.BackgroundManager(sbProfile);
+    ctx.confineWrites = store.settings.confineWrites !== false;
     const registry = new c.registry.ToolRegistry(ctx);
-    // 无人值守：自动放行（用户创建定时任务时已知悉）。
-    const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, goal: store.goals[cwd] || "", autoApprove: true, maxLoops: 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: await effectiveContextWindow(config), autoMemory: c.autoMemory.createAutoMemory(llm, true, () => memoryFileFor(cwd), strongLLMForMemory) });
+    for (const t of tools.browserToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } }
+    for (const t of githubToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } }
+    if (store.githubTokenEnc) { for (const t of githubWriteToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } }
+    const subAgents = agentDefs.map((d) => ({ name: d.name, description: d.description }));
+    const hooks = await c.hooks.loadHooks(cwd);
+    const perms = await c.permissions.loadPermissions(cwd);
+    // 无人值守：自动放行（用户创建定时任务时已知悉），但仍走 perms.check（deny 规则要生效，避免误删）和 hooks.lifecycle。
+    const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, goal: store.goals[cwd] || "", userSystemPrompt: composeUserPrompt(), subAgents, hooks, checkPermission: (t, a) => perms.check(t, a), autoApprove: true, maxLoops: 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: ctxWin, verifyLoop: store.settings.verifyLoop !== false, mutatingTools: CONTROL_TOOLS, autoMemory: c.autoMemory.createAutoMemory(llm, true, () => memoryFileFor(cwd), strongLLMForMemory) });
+    agent.setConfirm(() => true); // 无人值守：所有审批直接放行（perms.deny 仍由 checkPermission 拦截）
+    try { hooks.lifecycle && hooks.lifecycle("sessionStart", { cwd }).catch(() => {}); } catch (e2) { logErr("main", e2); }
     let finalText = "", sawDelta = false;
-    for await (const ev of agent.run(task.prompt, new AbortController().signal)) {
+    for await (const ev of agent.run(task.prompt, abort.signal)) {
       if (ev.type === "text_delta") { sawDelta = true; finalText += ev.text; }
       else if (ev.type === "text" && !sawDelta) finalText = ev.text;
     }
@@ -1680,12 +1593,21 @@ async function runScheduledTask(task) {
     await c.session.saveSession(cwd, id, agent.exportHistory(), "⏰ " + task.prompt.slice(0, 28));
     task.lastRun = startedAt; task.lastResult = (finalText || "已完成").replace(/\s+/g, " ").trim().slice(0, 200); task.lastSessionId = id;
   } catch (err) {
-    task.lastRun = startedAt; task.lastResult = "出错：" + String((err && err.message) || err);
+    const aborted = abort.signal.aborted;
+    task.lastRun = startedAt;
+    task.lastResult = aborted ? "已手动中断" : "出错：" + String((err && err.message) || err);
   } finally {
+    // 释放本任务自己开的 shell/background：否则子进程会泄漏（一直挂着直到 Electron 退出）
+    if (schedCtx) {
+      try { schedCtx.shell && schedCtx.shell.kill(); } catch (e2) { logErr("sched:shell", e2); }
+      try { schedCtx.background && schedCtx.background.stopAll(); } catch (e2) { logErr("sched:bg", e2); }
+    }
     schedRunning = false;
+    schedAbort = null; // 清理：下次中断时不会误触已结束的任务
     if (task.schedule && task.schedule.type === "once") task.enabled = false;
     else if (task.enabled) task.nextRun = computeNextRun(task.schedule, Date.now());
     saveStore();
+    dbgLog("[sched] ✓ 任务结束 id=" + task.id + " result=" + (task.lastResult || "").slice(0, 60) + " aborted=" + abort.signal.aborted);
     win?.webContents.send("scheduled-status", { id: task.id, running: false });
     win?.webContents.send("scheduled-ran", { id: task.id, result: task.lastResult });
     try { if (Notification.isSupported()) new Notification({ title: "定时任务已完成", body: task.prompt.slice(0, 60) }).show(); } catch (e2) { logErr("main", e2); }
@@ -1706,8 +1628,8 @@ function startScheduler() {
   }, 20000);
 }
 
-ipcMain.handle("list-scheduled", async () => store.scheduled);
-ipcMain.handle("save-scheduled", async (_e, task) => {
+safeHandle("list-scheduled", async () => store.scheduled);
+safeHandle("save-scheduled", async (_e, task) => {
   const t = Object.assign({}, task);
   if (!t.id) t.id = "sch-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   if (!t.createdAt) t.createdAt = Date.now();
@@ -1719,28 +1641,57 @@ ipcMain.handle("save-scheduled", async (_e, task) => {
   saveStore();
   return store.scheduled;
 });
-ipcMain.handle("delete-scheduled", async (_e, id) => { store.scheduled = store.scheduled.filter((t) => t.id !== id); saveStore(); return store.scheduled; });
-ipcMain.handle("run-scheduled-now", async (_e, id) => { const t = store.scheduled.find((x) => x.id === id); if (t) runScheduledTask(t); return true; });
+safeHandle("delete-scheduled", async (_e, id) => { store.scheduled = store.scheduled.filter((t) => t.id !== id); saveStore(); return store.scheduled; });
+safeHandle("run-scheduled-now", async (_e, id) => { const t = store.scheduled.find((x) => x.id === id); if (t) runScheduledTask(t); return true; });
+// 面板打开时主动查询当前是否有正在跑的定时任务：否则要等下一次 scheduled-status 事件才会更新按钮状态，
+// 但首次打开面板时如果任务已经在跑，事件不会重发，按钮一直 disabled，用户无法中断。
+safeHandle("get-scheduled-status", () => {
+  return { running: schedRunning, id: schedAbort ? schedAbort.taskId : null };
+});
+// 中断当前正在运行的定时任务：之前 agent.run 的 signal 是裸 AbortController，
+// 用户/前端无法触达 abort()，任务一旦启动就只能等它跑完（maxLoops=200 可能很久）。
+// 现在保存 controller，前端可发 interrupt-scheduled 触发中断。
+safeHandle("interrupt-scheduled", async () => {
+  if (!schedAbort) { dbgLog("[sched] interrupt 收到但无任务在跑"); return { ok: true, interrupted: false, reason: "没有正在运行的定时任务" }; }
+  dbgLog("[sched] ⛔ 收到中断请求 id=" + schedAbort.taskId);
+  try { schedAbort.controller.abort(); } catch (e) { logErr("interrupt-scheduled", e); return { ok: false, error: String((e && e.message) || e) }; }
+  return { ok: true, interrupted: true };
+});
 
-// 读图片文件为 base64（拖图片进窗口时用；8MB 上限防内存爆炸）。
-ipcMain.handle("read-image-base64", async (_e, p) => {
+// 读图片/视频文件为 base64（拖入窗口时用）。图片 8MB、视频 36MB 上限（对齐请求体限制，防内存爆炸）。
+safeHandle("read-image-base64", async (_e, p) => {
   try {
     const abs = String(p || "");
-    const mime = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" }[path.extname(abs).toLowerCase()];
-    if (!mime) return { ok: false, error: "不是支持的图片格式" };
+    const ext = path.extname(abs).toLowerCase();
+    const imgMime = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" }[ext];
+    const vidMime = { ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm", ".mkv": "video/x-matroska", ".avi": "video/x-msvideo", ".m4v": "video/mp4" }[ext];
+    const mime = imgMime || vidMime;
+    if (!mime) return { ok: false, error: "不是支持的图片/视频格式" };
     const st = fs.statSync(abs);
-    if (!st.isFile() || st.size > 8 * 1024 * 1024) return { ok: false, error: "文件过大（>8MB）或不是文件" };
-    return { ok: true, mime, data: fs.readFileSync(abs).toString("base64"), name: path.basename(abs) };
+    const cap = vidMime ? 36 * 1024 * 1024 : 8 * 1024 * 1024;
+    if (!st.isFile() || st.size > cap) return { ok: false, error: vidMime ? "视频过大（>36MB）——原生视频请先压缩/截取" : "文件过大（>8MB）或不是文件" };
+    return { ok: true, mime, data: fs.readFileSync(abs).toString("base64"), name: path.basename(abs), video: !!vidMime };
   } catch (e2) { logErr("main", e2); return { ok: false, error: String((e2 && e2.message) || e2) }; }
 });
 
-ipcMain.on("run", async (e, payload) => {
+// 界面核实「到底有没有真在跑的任务」——用后端权威的 runs Map，避免界面残留的假"运行中"标记把用户堵死。
+safeHandle("runs-active", () => ({ active: runs.size > 0, convIds: [...runs.keys()] }));
+safeOn("run", async (e, payload) => {
   const prompt = payload && typeof payload.prompt === "string" ? payload.prompt : "";
   const mode = (payload && payload.mode) || "chat"; // chat | plan
   if (payload && payload.permMode) { permMode = payload.permMode; store.settings.permMode = permMode; saveStore(); }
   if (prompt.trim() === "") return;
   const wantConv = payload && payload.convId ? String(payload.convId) : "";
-  if (runs.has(wantConv || currentSessionId)) return; // 同一对话同时只跑一个（界面侧会排队）；不同对话可并行
+  const dupConvId = wantConv || currentSessionId;
+  if (runs.has(dupConvId)) {
+    // 同一对话已有一个 run 在跑：前端原本静默 return，但这样前端 UI 会一直显示「运行中」并等待事件，
+    // 用户的二次点击完全无反馈。改为发一条 finish:dup 事件，让前端知道本次请求被合并/丢弃。
+    dbgLog("[run] 重复对话 ID 已有运行，发 finish:dup convId=" + dupConvId);
+    try {
+      e.sender.send("event", { type: "finish", convId: dupConvId, reason: "dup", msg: "该对话已有任务在运行，本次请求已忽略。" });
+    } catch (e2) { logErr("run:dup", e2); }
+    return;
+  }
   let runSess = null, runConvId = null, strongEph = null;
   const abort = new AbortController();
   try {
@@ -1749,8 +1700,19 @@ ipcMain.on("run", async (e, payload) => {
     // 这样用户切去看别的项目、或后台自动开发跑别的项目时，各跑各的、互不串（不靠全局 currentCwd 猜）。
     const wantDir = payload && payload.projectDir ? String(payload.projectDir) : currentCwd;
     if (wantDir && wantDir !== currentCwd && fs.existsSync(wantDir)) {
+      const prevCwd = currentCwd;
+      const prevLastCwd = store.settings.lastCwd;
       currentCwd = wantDir; store.settings.lastCwd = wantDir; saveStore();
-      sess = await buildSession(wantDir);
+      try {
+        sess = await buildSession(wantDir);
+      } catch (e2) {
+        // buildSession 失败：回滚 currentCwd，否则后续 ensureSession 会用错的项目目录
+        logErr("run:buildSession", e2);
+        currentCwd = prevCwd;
+        store.settings.lastCwd = prevLastCwd;
+        saveStore();
+        throw e2;
+      }
     }
     let s = await ensureSession();
     // 界面指定了对话 ID 且与后端当前不一致（切换竞态等）→ 以界面为准，重新对位再跑，
@@ -1816,26 +1778,35 @@ ipcMain.on("run", async (e, payload) => {
     // 展开 @文件/@目录：把 @路径 换成文件内容/目录结构带进对话（和 CLI 一致）。
     try { const r = await c.mentions.expandMentions(runCwd, input); if (r && typeof r.text === "string") input = r.text; } catch (e2) { logErr("main", e2); }
     const trackerBefore = (s.ctx && s.ctx.tracker) ? s.ctx.tracker.size : 0;
-    // 图片附件（多模态）：校验 mime/体积/数量后随用户消息传给模型（需当前模型支持视觉）。
+    // 多模态附件（图片 / 视频）：校验 mime/体积/数量后随用户消息传给模型（需当前模型支持视觉/视频，如 MiMo）。
+    // 图片单张上限 12MB、视频单个上限 48MB（base64 内联；再大用整段视频会撑爆请求体，应先压缩/截取）。
     const runImages = (Array.isArray(payload && payload.images) ? payload.images : [])
-      .filter((i) => i && /^image\//.test(String(i.mimeType || "")) && typeof i.data === "string" && i.data.length > 0 && i.data.length < 12 * 1024 * 1024)
+      .filter((i) => {
+        if (!i || typeof i.data !== "string" || i.data.length === 0) return false;
+        const m = String(i.mimeType || "");
+        if (/^image\//.test(m)) return i.data.length < 12 * 1024 * 1024;
+        if (/^video\//.test(m)) return i.data.length < 48 * 1024 * 1024; // base64 后约 48MB → 原始约 36MB
+        return false;
+      })
       .slice(0, 6)
       .map((i) => ({ mimeType: String(i.mimeType), data: String(i.data) }));
     const emit = (o) => e.sender.send("event", Object.assign({ convId: runConvId }, o));
     const localLabel = String((s.config && s.config.model) || "").replace(/^.*\//, "");
     const engineEv = (side, label, phase) => emit({ type: "engine", who: side, label, phase });
-    // 自动模式「API 定蓝图 → 本地照做」：强模型定架构+设计系统（每项目只定一次、存盘复用，省调用防限流），本地全程遵循。
+    // 自动模式「API 定蓝图 → 本地照做」：强模型定架构+设计系统，本地全程遵循。
+    // 只在用户表达开发意图时才生成/注入蓝图；闲聊、问答跳过。蓝图过旧时自动刷新。
     if (mode !== "plan" && store.settings.modelMode === "auto" && store.settings.reviewerProfile && store.settings.autoPlan !== false && !abort.signal.aborted && !strongEph) {
-      let blueprint = readBlueprint(runCwd); // 已有蓝图 → 直接复用，不再调 API
-      if (!blueprint) {
+      const dec = bpUtils.blueprintDecision(input, runCwd, blueprintPath);
+
+      // 生成蓝图（无蓝图 + 开发意图）
+      if (dec.generate) {
         const planner = await buildProfileLLM(store.settings.reviewerProfile);
         if (planner) {
           emit({ type: "notice", text: "🧭 " + planner.name + " 正在定项目蓝图（架构 + 设计系统，只定这一次）…" });
           engineEv("api", planner.name, "定蓝图");
           try {
-            // 限流会 401(governor)，withRetry 已放行重试；这里再兜一层，失败明确提示而非静默。
-            blueprint = await runBlueprint(planner, input, projectSnapshot(runCwd));
-            if (blueprint) { saveBlueprint(runCwd, blueprint); emit({ type: "text", text: "\n\n**🧭 " + planner.name + " 定的项目蓝图（架构 + 设计规范，全程遵循）：**\n" + blueprint + "\n\n_本地模型开始按蓝图实现…_\n" }); }
+            const bp = await runBlueprint(planner, input, projectSnapshot(runCwd));
+            if (bp) { saveBlueprint(runCwd, bp); emit({ type: "text", text: "\n\n**🧭 " + planner.name + " 定的项目蓝图（架构 + 设计规范，全程遵循）：**\n" + bp + "\n\n_本地模型开始按蓝图实现…_\n" }); }
           } catch (e3) {
             logErr("plan", e3);
             const m = String((e3 && e3.message) || e3);
@@ -1844,8 +1815,32 @@ ipcMain.on("run", async (e, payload) => {
           engineEv("local", localLabel, "写码");
         }
       }
-      if (blueprint) {
-        input = "以下【项目蓝图】是更强的模型为本项目定好的架构与设计规范，是最高准则，请严格遵循（技术选型、文件划分、以及配色/间距/组件/精致细节等设计规范都要落实到位，做出高级、精致的成品，而不只是能跑）：\n\n" + blueprint + "\n\n【本次任务】\n" + input;
+
+      // 刷新过期蓝图（项目规模变化大时用强模型重定）
+      if (dec.refresh && !dec.generate) {
+        const planner = await buildProfileLLM(store.settings.reviewerProfile);
+        if (planner) {
+          emit({ type: "notice", text: "🔄 " + planner.name + " 正在刷新项目蓝图（项目规模变化较大）…" });
+          engineEv("api", planner.name, "刷新蓝图");
+          try {
+            const bp = await runBlueprint(planner, input, projectSnapshot(runCwd));
+            if (bp) { saveBlueprint(runCwd, bp); emit({ type: "text", text: "\n\n**🔄 " + planner.name + " 刷新后的项目蓝图：**\n" + bp + "\n" }); }
+          } catch (e3) {
+            logErr("plan", e3);
+            emit({ type: "notice", text: "⚠ 刷新蓝图失败，继续使用现有蓝图。", error: true });
+          }
+          engineEv("local", localLabel, "写码");
+        }
+      }
+
+      // 注入蓝图（有蓝图 + 开发意图）
+      if (dec.inject) {
+        const bp = readBlueprint(runCwd);
+        if (bp) {
+          // 去掉元数据行再注入，保持蓝图正文干净
+          const clean = bp.replace(/<!-- mofan-blueprint-meta:.*?-->/g, "").trim();
+          input = "以下【项目蓝图】是更强的模型为本项目定好的架构与设计规范，是最高准则，请严格遵循（技术选型、文件划分、以及配色/间距/组件/精致细节等设计规范都要落实到位，做出高级、精致的成品，而不只是能跑）：\n\n" + clean + "\n\n【本次任务】\n" + input;
+        }
       }
     }
     // 记录本地这轮的结束原因：stuck（卡死循环）/ max_loops（步数耗尽）说明「本地搞不定」，触发 API 接手。
@@ -1971,6 +1966,7 @@ ipcMain.on("run", async (e, payload) => {
     let ctx = null;
     try { const a = runSess && runSess.agent; if (a) ctx = { tokens: a.contextTokens, window: a.contextWindow, chars: a.contextChars, budget: a.contextBudget }; } catch (e2) { logErr("main", e2); }
     // 用量统计：把本次运行新增的真实 token 累进按日聚合（llm.totalUsage 为会话累计，取差值防重复计数）。
+    let runTokens = 0;
     try {
       const tot = runSess && runSess.llm && runSess.llm.totalUsage;
       if (tot && tot.totalTokens > 0) {
@@ -1978,6 +1974,7 @@ ipcMain.on("run", async (e, payload) => {
         const dp = Math.max(0, tot.promptTokens - runSess._usageSnap.promptTokens);
         const dc = Math.max(0, tot.completionTokens - runSess._usageSnap.completionTokens);
         runSess._usageSnap = { promptTokens: tot.promptTokens, completionTokens: tot.completionTokens };
+        runTokens = dp + dc; // 本轮真实 token（供界面每轮页脚显示）
         if (dp > 0 || dc > 0) {
           const st = (store.usageStats = store.usageStats || { totalPrompt: 0, totalCompletion: 0, runs: 0, byDay: {} });
           st.totalPrompt += dp; st.totalCompletion += dc; st.runs += 1;
@@ -1990,12 +1987,12 @@ ipcMain.on("run", async (e, payload) => {
         }
       }
     } catch (e3) { logErr("main", e3); }
-    e.sender.send("done", Object.assign({ convId: runConvId }, ctx || {}));
+    e.sender.send("done", Object.assign({ convId: runConvId, runTokens }, ctx || {}));
   }
 });
 // 中断按对话路由：只停用户指定的那个对话的任务。
 // 兜底链：精确 ID → 后端当前会话 → 只有一个在跑就停它（防 ID 分叉导致停止失灵）。
-ipcMain.on("interrupt", (_e, convId) => {
+safeOn("interrupt", (_e, convId) => {
   const r = runs.get(convId) || runs.get(currentSessionId) || (runs.size === 1 ? runs.values().next().value : null);
   if (!r) return;
   r.abort.abort();
@@ -2005,10 +2002,10 @@ ipcMain.on("interrupt", (_e, convId) => {
 
 // 后台任务（对标 Claude Code 的 Background tasks）：列出/查看输出/停止长驻进程。
 // 工作面板「文件」标签：项目文件树（只读缩进文本）。
-ipcMain.handle("list-tree", async () => { const c = await loadCore(); try { return await c.mentions.listProjectTree(currentCwd); } catch { return ""; } });
+safeHandle("list-tree", async () => { const c = await loadCore(); try { return await c.mentions.listProjectTree(currentCwd); } catch { return ""; } });
 // 工作面板：读取项目内文件供预览（只读、限制在项目目录内、大小封顶）。
 // 在访达中显示项目内文件（文件树右键菜单用）；沿用 read-project-file 的越界防护。
-ipcMain.handle("reveal-file", (_e, rel) => {
+safeHandle("reveal-file", (_e, rel) => {
   try {
     const abs = path.resolve(currentCwd, String(rel || ""));
     if (abs !== currentCwd && !abs.startsWith(currentCwd + path.sep)) return { ok: false };
@@ -2017,7 +2014,7 @@ ipcMain.handle("reveal-file", (_e, rel) => {
   } catch (e2) { logErr("main", e2); return { ok: false }; }
 });
 
-ipcMain.handle("read-project-file", async (_e, rel) => {
+safeHandle("read-project-file", async (_e, rel) => {
   try {
     const abs = path.resolve(currentCwd, String(rel || ""));
     if (abs !== currentCwd && !abs.startsWith(currentCwd + path.sep)) return { ok: false, error: "越出项目目录" };
@@ -2030,8 +2027,8 @@ ipcMain.handle("read-project-file", async (_e, rel) => {
   } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 });
 // Run ▶：按项目记住的命令跑起来（后台进程，输出实时进「终端」标签）。
-ipcMain.handle("get-run-cmd", async () => store.runCmds[currentCwd] || "");
-ipcMain.handle("run-project", async (_e, cmd) => {
+safeHandle("get-run-cmd", async () => store.runCmds[currentCwd] || "");
+safeHandle("run-project", async (_e, cmd) => {
   const c = String(cmd || "").trim();
   if (!c) return { ok: false, error: "命令为空" };
   store.runCmds[currentCwd] = c; saveStore();
@@ -2040,13 +2037,13 @@ ipcMain.handle("run-project", async (_e, cmd) => {
   const id = s2.ctx.background.start(c, currentCwd);
   return { ok: true, id };
 });
-ipcMain.handle("bg-list", async () => { const s = await ensureSession(); return (s.ctx && s.ctx.background) ? s.ctx.background.list() : []; });
-ipcMain.handle("bg-output", async (_e, id) => { const s = await ensureSession(); return (s.ctx && s.ctx.background) ? s.ctx.background.snapshot(id) : { found: false }; });
-ipcMain.handle("bg-stop", async (_e, id) => { const s = await ensureSession(); return (s.ctx && s.ctx.background) ? s.ctx.background.stop(id) : false; });
+safeHandle("bg-list", async () => { const s = await ensureSession(); return (s.ctx && s.ctx.background) ? s.ctx.background.list() : []; });
+safeHandle("bg-output", async (_e, id) => { const s = await ensureSession(); return (s.ctx && s.ctx.background) ? s.ctx.background.snapshot(id) : { found: false }; });
+safeHandle("bg-stop", async (_e, id) => { const s = await ensureSession(); return (s.ctx && s.ctx.background) ? s.ctx.background.stop(id) : false; });
 
 // 撤销文件改动（Claude Code 的 checkpoint/undo）：ChangeTracker 在每次写入前已快照。
-ipcMain.handle("undo-count", async () => { const s = await ensureSession(); return s.ctx && s.ctx.tracker ? s.ctx.tracker.size : 0; });
-ipcMain.handle("undo-change", async () => {
+safeHandle("undo-count", async () => { const s = await ensureSession(); return s.ctx && s.ctx.tracker ? s.ctx.tracker.size : 0; });
+safeHandle("undo-change", async () => {
   const s = await ensureSession();
   if (!s.ctx || !s.ctx.tracker) return null;
   try { const msg = await s.ctx.tracker.undo(); return { msg, remaining: s.ctx.tracker.size }; }
@@ -2054,7 +2051,7 @@ ipcMain.handle("undo-change", async () => {
 });
 
 // 右上角工具栏：在外部应用打开当前项目。
-ipcMain.handle("open-in", async (_e, target) => {
+safeHandle("open-in", async (_e, target) => {
   const dir = currentCwd;
   try {
     if (target === "finder") { await shell.openPath(dir); return true; }
@@ -2066,14 +2063,14 @@ ipcMain.handle("open-in", async (_e, target) => {
 
 // 导出当前对话为 Markdown。
 // 分享为网页：界面把带样式的对话 HTML 传来，存成独立文件（本地版"分享链接"）。
-ipcMain.handle("save-html", async (_e, html, title) => {
+safeHandle("save-html", async (_e, html, title) => {
   const safe = String(title || "对话分享").replace(/[/\\:*?"<>|]/g, "_").slice(0, 60);
   const r = await dialog.showSaveDialog(win, { defaultPath: path.join(app.getPath("downloads"), safe + ".html"), filters: [{ name: "网页", extensions: ["html"] }] });
   if (r.canceled || !r.filePath) return null;
   try { fs.writeFileSync(r.filePath, String(html || ""), "utf8"); return r.filePath; } catch { return null; }
 });
-ipcMain.handle("open-logs", async () => { try { fs.mkdirSync(LOG_DIR, { recursive: true }); await shell.openPath(LOG_DIR); return true; } catch (e2) { logErr("openLogs", e2); return false; } });
-ipcMain.handle("export-conversation", async () => {
+safeHandle("open-logs", async () => { try { fs.mkdirSync(LOG_DIR, { recursive: true }); await shell.openPath(LOG_DIR); return true; } catch (e2) { logErr("openLogs", e2); return false; } });
+safeHandle("export-conversation", async () => {
   const s = await ensureSession();
   const hist = s.agent.exportHistory();
   const lines = ["# Agent 对话导出", "", "> 项目：" + currentCwd + "　模型：" + s.config.model, ""];
@@ -2101,7 +2098,7 @@ function rewindHistoryTo(s, userIndex) {
   }
   s.agent.importHistory(hist.slice(0, cut));
 }
-ipcMain.handle("rewind-history", async (_e, userIndex) => {
+safeHandle("rewind-history", async (_e, userIndex) => {
   const s = await ensureSession();
   rewindHistoryTo(s, userIndex);
   try { const c = await loadCore(); await c.session.saveSession(currentCwd, currentSessionId, s.agent.exportHistory()); } catch (e2) { logErr("main", e2); }
@@ -2109,7 +2106,7 @@ ipcMain.handle("rewind-history", async (_e, userIndex) => {
 });
 // 一体化回溯（对标 Claude Code checkpoints）：对话回到第 N 条用户消息之前，
 // 并把该消息之后的文件改动全部撤销（仅本进程会话内记录的改动）。
-ipcMain.handle("rewind-checkpoint", async (_e, userIndex) => {
+safeHandle("rewind-checkpoint", async (_e, userIndex) => {
   const s = await ensureSession();
   let filesRestored = 0;
   const cp = [...s.checkpoints].reverse().find((c) => c.userIndex === userIndex);
@@ -2148,10 +2145,10 @@ function listProjectFiles(root, query, limit) {
   out.sort((a, b) => a.split("/").length - b.split("/").length || a.length - b.length);
   return out.slice(0, cap);
 }
-ipcMain.handle("list-files", async (_e, query) => listProjectFiles(currentCwd, query));
+safeHandle("list-files", async (_e, query) => listProjectFiles(currentCwd, query));
 
 // Git 状态（编码设置页）：读当前项目的分支与改动。
-ipcMain.handle("git-status", async () => new Promise((resolve) => {
+safeHandle("git-status", async () => new Promise((resolve) => {
   execFile("git", ["status", "--porcelain=v1", "-b"], { cwd: currentCwd, timeout: 5000 }, (err, stdout) => {
     if (err) return resolve({ ok: false, reason: /ENOENT/.test(String(err)) ? "系统未安装 git" : "当前目录不是 git 仓库" });
     let branch = ""; const files = [];
@@ -2166,14 +2163,14 @@ ipcMain.handle("git-status", async () => new Promise((resolve) => {
 
 // 读取项目/全局的钩子、MCP、权限配置（编码设置页展示用）。
 function readJson(p) { try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; } }
-ipcMain.handle("read-config", async () => {
+safeHandle("read-config", async () => {
   const proj = path.join(currentCwd, ".agent"), home = path.join(os.homedir(), ".agent");
   const merge = (n) => ({ project: readJson(path.join(proj, n)), global: readJson(path.join(home, n)) });
   return { hooks: merge("hooks.json"), mcp: merge("mcp.json"), permissions: merge("permissions.json") };
 });
 
 // 环境信息（连接/环境设置页）。
-ipcMain.handle("env-info", async () => {
+safeHandle("env-info", async () => {
   const s = await ensureSession();
   const mask = (v) => (v ? v.slice(0, 4) + "••••••" : "");
   return {
@@ -2188,12 +2185,12 @@ ipcMain.handle("env-info", async () => {
 
 // 提示词优化（仿 Trae）：把大白话改写成结构化提示词。
 // 用量统计（设置→使用情况页）：真实 token 聚合，全部来自模型返回的 usage 字段。
-ipcMain.handle("get-usage-stats", () => ({
+safeHandle("get-usage-stats", () => ({
   stats: store.usageStats || { totalPrompt: 0, totalCompletion: 0, runs: 0, byDay: {} },
   model: store.settings.model || "",
 }));
 
-ipcMain.handle("optimize-prompt", async (_e, text) => {
+safeHandle("optimize-prompt", async (_e, text) => {
   const raw = String(text || "").trim();
   if (!raw) return raw;
   try { const c = await loadCore(); const s = await ensureSession(); return await c.optimizer.optimizePrompt(s.llm, raw); }
@@ -2260,7 +2257,7 @@ function buildMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-app.whenReady().then(() => { migrateApiKey(); buildMenu(); createWindow(); startScheduler(); });
+app.whenReady().then(() => { migrateApiKey(); buildMenu(); createWindow(); startScheduler(); }).catch((e) => { logErr("app.whenReady", e); });
 app.on("before-quit", () => { // 退出时杀掉所有会话（前台/运行中/退休）的持久 shell 与后台进程
   disposeSession(sess);
   for (const r of runs.values()) disposeSession(r.sess);

@@ -52,6 +52,12 @@ export interface LLMResponse {
     content?: { parts?: LLMPart[] };
     finishReason?: string;
   }>;
+  /**
+   * 本次调用的 token 用量（仅当外部 ModelAdapter 透传时存在）。
+   * LLM 类在委托给 externalAdapter 后，会从此字段回填 lastUsage_，
+   * 让多模型路由（RoutedLLM）场景下 contextTokens 也能正确反映实际用量。
+   */
+  usage?: LLMUsage;
 }
 
 /** 最多重试次数（含首次共 MAX_RETRIES 次尝试）。 */
@@ -191,7 +197,14 @@ export class LLM {
   ): Promise<LLMResponse> {
     // 有外部适配器时委托给适配器
     if (this.externalAdapter) {
-      return this.externalAdapter.generate(contents, declarations, systemInstruction, signal);
+      const resp = await this.externalAdapter.generate(contents, declarations, systemInstruction, signal);
+      // 之前直接 return resp，导致 RoutedLLM 多模型场景下 lastUsage_ 永不更新，
+      // agent.contextTokens 恒为 0，token 级压缩彻底失效。这里从 resp.usage 回填。
+      if (resp.usage) {
+        this.lastUsage_ = resp.usage;
+        this.addUsage(resp.usage);
+      }
+      return resp;
     }
     const body = this.buildBody(contents, declarations, systemInstruction, false);
     logger.debug(`请求模型 ${this.config.model}，contents=${contents.length} 段，工具=${declarations.length}`);
@@ -226,7 +239,21 @@ export class LLM {
   ): Promise<AsyncGenerator<LLMResponse>> {
     // 有外部适配器时委托给适配器
     if (this.externalAdapter) {
-      return this.externalAdapter.generateStream(contents, declarations, systemInstruction, signal);
+      // 之前直接 return adapter 的迭代器，导致流式场景下 lastUsage_ 永不更新。
+      // 这里包裹一层：消费 adapter 的迭代器，遇到带 usage 的 chunk 时回填 lastUsage_，
+      // 然后原样 yield 给上层（agent.ts）。
+      const inner = await this.externalAdapter.generateStream(contents, declarations, systemInstruction, signal);
+      const self = this;
+      async function* wrap(): AsyncGenerator<LLMResponse> {
+        for await (const chunk of inner) {
+          if (chunk.usage) {
+            self.lastUsage_ = chunk.usage;
+            self.addUsage(chunk.usage);
+          }
+          yield chunk;
+        }
+      }
+      return wrap();
     }
     const body = this.buildBody(contents, declarations, systemInstruction, true);
     logger.debug(
@@ -306,14 +333,17 @@ export class LLM {
           .filter((p) => typeof p.text === "string")
           .map((p) => p.text)
           .join("");
-        // 带图片的消息转成多模态 content 数组（OpenAI 兼容 image_url）；纯文本保持字符串（兼容性最好）。
-        const images = parts.filter((p) => p.inlineData);
-        if (images.length > 0) {
+        // 带图片/视频的消息转成多模态 content 数组；纯文本保持字符串（兼容性最好）。
+        // 图片走 image_url；视频走 video_url（OpenAI 兼容的原生视频格式，MiMo / Qwen-VL 等支持——模型直接读整段视频）。
+        const media = parts.filter((p) => p.inlineData);
+        if (media.length > 0) {
           const blocks: Array<Record<string, unknown>> = [];
           if (text.length > 0) blocks.push({ type: "text", text });
-          for (const p of images) {
+          for (const p of media) {
             const d = p.inlineData!;
-            blocks.push({ type: "image_url", image_url: { url: `data:${d.mimeType};base64,${d.data}` } });
+            const url = `data:${d.mimeType};base64,${d.data}`;
+            if (/^video\//.test(d.mimeType)) blocks.push({ type: "video_url", video_url: { url } });
+            else blocks.push({ type: "image_url", image_url: { url } });
           }
           messages.push({ role: "user", content: blocks });
         } else if (text.length > 0) {
