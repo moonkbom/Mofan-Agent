@@ -53,6 +53,7 @@ function saveStore() {
 const store = loadStore();
 store.recentProjects = Array.isArray(store.recentProjects) ? store.recentProjects : [];
 store.reasoningByModel = store.reasoningByModel && typeof store.reasoningByModel === "object" ? store.reasoningByModel : {}; // 推理级别按模型各记一份
+store.projectModelMode = store.projectModelMode && typeof store.projectModelMode === "object" ? store.projectModelMode : {}; // 自动模式按项目各记一份（防止在别的对话里开关串到正在跑的项目）
 store.settings = Object.assign({ permMode: "default", workMode: "coding", theme: "iceblue", model: "", customInstructions: "", persona: {}, confineWrites: true, contextBudget: 300000, maxLoops: 200, baseUrl: "", apiKey: "", contextWindow: 0, verifyLoop: true, computerUse: false, computerControl: false, sandboxCmd: true, perProjectMemory: false, autoPlan: true, apiPolishUi: false, reasoningEffort: "" }, store.settings);
 // 一次性迁移：把默认主题切到「冰蓝白」（老用户已存过 theme，故显式迁移一次；之后用户可自由改）。
 if (!store.settings.themeMigratedIceblue) { store.settings.theme = "iceblue"; store.settings.themeMigratedIceblue = true; saveStore(); }
@@ -137,6 +138,12 @@ function effectiveConfig(base, cwd) {
   const baseUrl = (((pc && pc.baseUrl) || store.settings.baseUrl) || "").trim() || base.baseUrl;
   const apiKey = pc ? (pc.apiKeyEnc ? decKey(pc.apiKeyEnc) : "") : (storedApiKey() || base.apiKey);
   return Object.assign({}, base, { model, baseUrl, apiKey, reasoningEffort: (store.reasoningByModel && store.reasoningByModel[model]) || "" });
+}
+// 自动模式按项目取：该项目设过就用它自己的；没设过回退旧的全局值（迁移期兼容）。
+// 在项目 B 开/关自动模式只写 B 自己的格子，正在跑自动开发的项目 A 完全不受影响。
+function modelModeFor(cwd) {
+  const m = store.projectModelMode ? store.projectModelMode[cwd] : undefined;
+  return m === "auto" || m === "single" ? m : (store.settings.modelMode || "single");
 }
 // 把当前活跃连接快照到「本项目专属连接」——用户在某项目里换了模型，就记成这个项目的。
 function snapshotProjectConn(cwd) {
@@ -707,6 +714,7 @@ ipcMain.handle("get-info", async () => {
     settings: safeSettings, apiKeySet: !!(store.settings.apiKeyEnc || (store.settings.apiKey || "").trim()),
     projects: store.recentProjects, goal: store.goals[currentCwd] || "",
     general: currentCwd === GENERAL_DIR, generalDir: GENERAL_DIR,
+    modelMode: modelModeFor(currentCwd), // 当前工作区自己的自动模式（按项目各记）
   };
 });
 
@@ -1696,7 +1704,7 @@ async function runReview(reviewer, userReq, diff, blueprint) {
 ipcMain.handle("get-model-mode", () => {
   const curModel = sess ? sess.config.model : (store.settings.model || "");
   return {
-    mode: store.settings.modelMode || "single",
+    mode: modelModeFor(currentCwd), // 当前项目自己的自动模式
     reviewerProfile: store.settings.reviewerProfile || "",
     reviewCycles: store.settings.reviewCycles || 2,
     autoEscalate: store.settings.autoEscalate !== false,
@@ -1708,14 +1716,15 @@ ipcMain.handle("get-model-mode", () => {
   };
 });
 ipcMain.handle("set-model-mode", (_e, patch) => {
-  if (patch && "mode" in patch) store.settings.modelMode = patch.mode === "auto" ? "auto" : "single";
+  // 自动模式只写「当前项目」的格子（不再写全局），别的项目（含正在跑自动开发的）不受影响。
+  if (patch && "mode" in patch) { store.projectModelMode = store.projectModelMode || {}; store.projectModelMode[currentCwd] = patch.mode === "auto" ? "auto" : "single"; }
   if (patch && "reviewerProfile" in patch) store.settings.reviewerProfile = String(patch.reviewerProfile || "");
   if (patch && "reviewCycles" in patch) { const n = parseInt(patch.reviewCycles, 10); store.settings.reviewCycles = Number.isFinite(n) && n > 0 ? Math.min(5, n) : 2; }
   if (patch && "autoEscalate" in patch) store.settings.autoEscalate = !!patch.autoEscalate;
   if (patch && "autoPlan" in patch) store.settings.autoPlan = !!patch.autoPlan;
   if (patch && "apiPolishUi" in patch) store.settings.apiPolishUi = !!patch.apiPolishUi;
   saveStore();
-  return { ok: true, mode: store.settings.modelMode };
+  return { ok: true, mode: modelModeFor(currentCwd) };
 });
 
 // 语音输入：把录音发到当前连接的 /audio/transcriptions（OpenAI Whisper 兼容）转成文字。
@@ -1772,7 +1781,7 @@ ipcMain.handle("autodev-questions", async (_e, payload) => {
     return qs;
   };
   // 出题优先用审查档案的强模型（token 极少，但问题质量定项目方向）；它挂了退回当前模型；再挂才用通用题兜底。
-  if (store.settings.modelMode === "auto" && store.settings.reviewerProfile) {
+  if (modelModeFor(currentCwd) === "auto" && store.settings.reviewerProfile) {
     try {
       const r = await buildProfileLLM(store.settings.reviewerProfile);
       if (r) return { ok: true, questions: await gen(r.llm), by: r.name };
@@ -2036,7 +2045,7 @@ ipcMain.on("run", async (e, payload) => {
     const localLabel = String((s.config && s.config.model) || "").replace(/^.*\//, "");
     const engineEv = (side, label, phase) => emit({ type: "engine", who: side, label, phase });
     // 自动模式「API 定蓝图 → 本地照做」：强模型定架构+设计系统（每项目只定一次、存盘复用，省调用防限流），本地全程遵循。
-    if (mode !== "plan" && store.settings.modelMode === "auto" && store.settings.reviewerProfile && store.settings.autoPlan !== false && !abort.signal.aborted && !strongEph) {
+    if (mode !== "plan" && modelModeFor(runCwd) === "auto" && store.settings.reviewerProfile && store.settings.autoPlan !== false && !abort.signal.aborted && !strongEph) {
       let blueprint = readBlueprint(runCwd); // 已有蓝图 → 直接复用，不再调 API
       if (!blueprint) {
         const planner = await buildProfileLLM(store.settings.reviewerProfile);
@@ -2078,7 +2087,7 @@ ipcMain.on("run", async (e, payload) => {
     // 两条路径都用完即弃的隔离会话，主会话始终是本地模型 → 接手结束自动「切回本地」。
     // （emit / localLabel / engineEv 已在本轮开头声明，供定方案与接手共用）
     const changed = ((s.ctx && s.ctx.tracker) ? s.ctx.tracker.size : 0) > trackerBefore;
-    const autoOn = mode !== "plan" && store.settings.modelMode === "auto" && store.settings.reviewerProfile && !abort.signal.aborted && !strongEph; // 强模型阶段本身就是强模型，跳过「本地写→API审/接手/精修」那套收尾
+    const autoOn = mode !== "plan" && modelModeFor(runCwd) === "auto" && store.settings.reviewerProfile && !abort.signal.aborted && !strongEph; // 按本次运行所在项目判自动模式（别的对话开关不串）；强模型阶段本身就是强模型，跳过「本地写→API审/接手/精修」那套收尾
     const localFailed = finishEv && (finishEv.reason === "stuck" || finishEv.reason === "max_loops");
     if (autoOn && localFailed && store.settings.autoEscalate !== false) {
       const reviewer = await buildProfileLLM(store.settings.reviewerProfile);

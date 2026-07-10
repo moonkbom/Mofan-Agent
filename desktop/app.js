@@ -420,8 +420,8 @@
       const next = autoOn ? "single" : "auto"; closeMenu();
       try { await api.setModelMode({ mode: next }); } catch (e) { console.warn("agent-ui", e); }
       state.modelMode = next; paintComposerMeta();
-      if (next === "auto" && !hasReviewer) toast("已开自动模式，但未指定审查模型 —— 去「设置 → 模型模式」选一个", true);
-      else toast(next === "auto" ? "⚡ 已开启自动模式" : "已切回普通模式（单模型）");
+      if (next === "auto" && !hasReviewer) toast("已开自动模式（仅当前项目），但未指定审查模型 —— 去「设置 → 模型模式」选一个", true);
+      else toast(next === "auto" ? "⚡ 已开启自动模式（仅当前项目）" : "已切回普通模式（仅当前项目，别的项目不受影响）");
     });
     // 推理级别：点分档即生效（菜单不关，便于对比），设错也无妨——服务器不支持会自动忽略。
     menu.querySelectorAll("[data-rseg] button").forEach((b) => b.addEventListener("click", async (e) => {
@@ -470,6 +470,7 @@
     if (r.model) state.model = r.model;
     state.goal = (await api.getGoal()) || "";
     try { const mm = await api.listModels(); state.models = mm.models || []; if (mm.current) state.model = mm.current; } catch (e) { console.warn("agent-ui", e); }
+    try { const m = await (api.getModelMode ? api.getModelMode() : null); if (m) state.modelMode = m.mode || "single"; } catch (e) { console.warn("agent-ui", e); } // 自动模式按项目各记，切工作区要刷新 ⚡ 标签
     updateHero(); renderProjects(); paintComposerMeta(); goHome(); refreshConvs(); renderTopbar(); adBar();
   }
 
@@ -1608,6 +1609,7 @@
     state.projectName = (knownProj && knownProj.name) || r.cwd.split("/").pop() || r.cwd;
     state.activeConv = null; // 换项目 = 换视图：断开对上一个项目对话的指向，避免它「在跑」的状态渗到新项目的按钮/线程里
     state.goal = (await api.getGoal()) || "";
+    try { const m = await (api.getModelMode ? api.getModelMode() : null); if (m) state.modelMode = m.mode || "single"; } catch (e) { console.warn("agent-ui", e); } // 自动模式按项目各记，切项目要刷新 ⚡ 标签
     updateHero(); renderProjects(); paintComposerMeta(); goHome(); refreshConvs(); renderTopbar(); adBar();
     adDetectResumable(); // 当前项目若有未完成计划、且没有正在跑的自动开发 → 挂出「继续」横幅（内部有 state.autodev 守卫）
   }
@@ -3035,7 +3037,7 @@
       const info = await api.getInfo();
       state.model = info.model || ""; state.baseUrl = info.baseUrl || ""; state.cwd = info.cwd || "";
       state.settings = info.settings || {}; state.apiKeySet = !!info.apiKeySet; state.permMode = state.settings.permMode || "default";
-      state.modelMode = state.settings.modelMode || "single";
+      state.modelMode = info.modelMode || state.settings.modelMode || "single"; // 当前工作区自己的自动模式（按项目各记）
       applyTheme(); applyFonts();
       state.general = info.general !== false; // 后端默认进「普通对话」；只有真进了项目才 false
       state.projects = info.projects || [];
