@@ -17,6 +17,7 @@ const DIST = app.isPackaged
 const SKILLS_DIR = path.join(DIST, "..", "skills");
 const AGENTS_DIR = path.join(DIST, "..", "agents"); // 内置子 Agent
 const USER_AGENTS_DIR = path.join(os.homedir(), ".agent", "agents"); // 用户自定义子 Agent（全局）
+const USER_SKILLS_DIR = path.join(os.homedir(), ".agent", "skills"); // 用户安装的技能（从 GitHub 热门发现下载，全局可用）
 async function loadAgentDefs(cwd) {
   const c = await loadCore();
   try { return await c.agents.loadAgentDefsFrom([AGENTS_DIR, USER_AGENTS_DIR, path.join(cwd, "agents")]); } catch { return []; }
@@ -876,7 +877,7 @@ function hotSwapTools(defs, on) {
 ipcMain.handle("list-skills", async () => {
   const c = await loadCore();
   try {
-    const dirs = [SKILLS_DIR, path.join(currentCwd, "skills")];
+    const dirs = [SKILLS_DIR, USER_SKILLS_DIR, path.join(currentCwd, "skills")];
     const skills = await c.skills.loadSkillsFrom(dirs);
     return skills.map((s) => ({ name: s.name, description: s.description }));
   } catch { return []; }
@@ -1053,6 +1054,94 @@ ipcMain.handle("agentmarket-uninstall", async (_e, stem) => {
   try { fs.unlinkSync(path.join(USER_AGENTS_DIR, safeAgentName(stem) + ".md")); } catch (e) { logErr("agentmarket", e); }
   if (!sessInUse(sess)) sess = await buildSession(currentCwd);
   return { ok: true };
+});
+
+// ── 🔥 热门发现：实时搜 GitHub 各社区的热门「技能」和「工具(MCP)」，一键下载安装 ──
+function ghHeaders() { const tok = ghToken(); return Object.assign({ "User-Agent": "agent-desktop", Accept: "application/vnd.github+json" }, tok ? { Authorization: "Bearer " + tok } : {}); }
+// 每种类别一组精选查询词（覆盖各社区常见命名/话题），合并去重、按星标或更新时间排。
+const DISCOVER_QUERIES = {
+  skill: ['topic:claude-skills', 'topic:claude-code', 'topic:agent-skills', '"claude skills" in:name,description', '"agent skills" in:name,description'],
+  tool: ['topic:mcp-server', 'topic:model-context-protocol', '"mcp server" in:name,description'],
+};
+ipcMain.handle("discover-search", async (_e, payload) => {
+  try {
+    const kind = (payload && payload.kind) === "tool" ? "tool" : "skill";
+    const sort = (payload && payload.sort) === "updated" ? "updated" : "stars";
+    const extra = String((payload && payload.q) || "").trim();
+    const queries = extra ? [extra + (kind === "tool" ? " mcp" : " skill") + " in:name,description,readme"] : DISCOVER_QUERIES[kind];
+    const byName = new Map();
+    for (const q of queries) {
+      const url = "https://api.github.com/search/repositories?q=" + encodeURIComponent(q) + "&sort=" + sort + "&order=desc&per_page=20";
+      let r;
+      try { r = await fetch(url, { headers: ghHeaders(), signal: AbortSignal.timeout(15000) }); }
+      catch (e) { logErr("discover", e); continue; }
+      if (!r.ok) { if (r.status === 403) return { ok: false, error: "GitHub 限流（到 设置→工具 连接 Token 可提额）" }; continue; }
+      const j = await r.json();
+      for (const it of (j.items || [])) {
+        if (byName.has(it.full_name)) continue;
+        byName.set(it.full_name, {
+          full_name: it.full_name, name: it.name, owner: (it.owner && it.owner.login) || "",
+          desc: it.description || "", stars: it.stargazers_count || 0, language: it.language || "",
+          updated: it.pushed_at || it.updated_at || "", url: it.html_url || "",
+        });
+      }
+      if (extra) break; // 用户自定义搜索只跑一条
+    }
+    let items = [...byName.values()];
+    items.sort((a, b) => sort === "updated" ? String(b.updated).localeCompare(String(a.updated)) : b.stars - a.stars);
+    return { ok: true, items: items.slice(0, 40) };
+  } catch (e) { logErr("discover", e); return { ok: false, error: String((e && e.message) || e) }; }
+});
+// 列出某仓库里像「技能」的 .md 文件（根目录 + skills/ 目录），供选择安装。
+ipcMain.handle("discover-skill-files", async (_e, fullName) => {
+  try {
+    const grab = async (sub) => {
+      const r = await fetch("https://api.github.com/repos/" + String(fullName) + "/contents/" + sub, { headers: ghHeaders(), signal: AbortSignal.timeout(15000) });
+      if (!r.ok) return [];
+      const j = await r.json();
+      return (Array.isArray(j) ? j : []).filter((x) => x.type === "file" && /\.md$/i.test(x.name) && !/^readme/i.test(x.name)).map((x) => ({ name: x.name, path: x.path }));
+    };
+    let files = [...await grab("skills"), ...await grab("")];
+    // 去重（按 path）
+    const seen = new Set(); files = files.filter((f) => !seen.has(f.path) && seen.add(f.path));
+    return { ok: true, files: files.slice(0, 40) };
+  } catch (e) { logErr("discover", e); return { ok: false, error: String((e && e.message) || e) }; }
+});
+// 安装技能：下载该 .md → ~/.agent/skills（全局可用，/技能 里立刻能选）。
+ipcMain.handle("discover-install-skill", async (_e, payload) => {
+  try {
+    const fullName = String((payload && payload.fullName) || ""), fpath = String((payload && payload.path) || "");
+    if (!fullName || !fpath) return { ok: false, error: "参数缺失" };
+    const r = await fetch("https://api.github.com/repos/" + fullName + "/contents/" + fpath, { headers: ghHeaders(), signal: AbortSignal.timeout(15000) });
+    if (!r.ok) return { ok: false, error: "HTTP " + r.status };
+    const j = await r.json();
+    const text = Buffer.from(String(j.content || ""), "base64").toString("utf8");
+    const base = fpath.split("/").pop().replace(/\.md$/i, "").replace(/[^\w一-龥-]/g, "-").replace(/^-+|-+$/g, "") || "skill";
+    fs.mkdirSync(USER_SKILLS_DIR, { recursive: true });
+    let dest = path.join(USER_SKILLS_DIR, base + ".md"), n = 2;
+    while (fs.existsSync(dest)) dest = path.join(USER_SKILLS_DIR, base + "-" + n++ + ".md");
+    fs.writeFileSync(dest, text, "utf8");
+    if (!sessInUse(sess)) sess = await buildSession(currentCwd); // 空闲重建，技能立刻可用
+    return { ok: true, name: path.basename(dest, ".md") };
+  } catch (e) { logErr("discover", e); return { ok: false, error: String((e && e.message) || e) }; }
+});
+// 安装工具(MCP)：读仓库 package.json，若是可执行 npm 包 → 加 npx MCP 条目；否则回退让用户去 GitHub 看安装说明。
+ipcMain.handle("discover-install-tool", async (_e, payload) => {
+  try {
+    const fullName = String((payload && payload.fullName) || ""); if (!fullName) return { ok: false, error: "参数缺失" };
+    const r = await fetch("https://api.github.com/repos/" + fullName + "/contents/package.json", { headers: ghHeaders(), signal: AbortSignal.timeout(15000) });
+    if (!r.ok) return { ok: false, needsManual: true, error: "该仓库不是 npm 包（无 package.json），请在 GitHub 看安装说明后到「MCP」页手动添加。" };
+    const pkg = JSON.parse(Buffer.from(String((await r.json()).content || ""), "base64").toString("utf8"));
+    const pkgName = pkg.name, hasBin = !!pkg.bin;
+    if (!pkgName || !hasBin) return { ok: false, needsManual: true, error: "该包没有可执行入口（bin），无法用 npx 直接跑，请到「MCP」页按仓库说明手动添加。" };
+    const srvName = String(pkgName).replace(/^@[^/]+\//, "").replace(/[^\w-]/g, "-");
+    const cfg = readMcpFile(); cfg.mcpServers = cfg.mcpServers || {};
+    if (cfg.mcpServers[srvName]) return { ok: false, error: "已存在同名 MCP：" + srvName };
+    cfg.mcpServers[srvName] = { command: "npx", args: ["-y", pkgName] };
+    writeMcpFile(cfg);
+    if (!sessInUse(sess)) sess = await buildSession(currentCwd);
+    return { ok: true, name: srvName, pkg: pkgName };
+  } catch (e) { logErr("discover", e); return { ok: false, error: String((e && e.message) || e) }; }
 });
 // 翻译助手：优先用审查档案（DeepSeek 等强模型，质量好），没有则用当前会话模型。best-effort，失败返回原文。
 async function translateToZh(text) {

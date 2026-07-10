@@ -6,7 +6,12 @@
   const V = window.Vendor || {};
   const api = window.agentAPI || {
     getInfo: async () => ({ model: "预览模式", cwd: "", settings: {}, projects: [] }),
-    selectFolder: async () => null, openProject: async () => null, enterGeneral: async () => ({ cwd: "~/Mofan", general: true, model: "预览模型" }), transcribeAudio: async () => ({ ok: false, error: "预览模式不支持语音转写" }), setReasoning: async (l) => ({ ok: true, level: l }), listProjects: async () => [],
+    selectFolder: async () => null, openProject: async () => null, enterGeneral: async () => ({ cwd: "~/Mofan", general: true, model: "预览模型" }), transcribeAudio: async () => ({ ok: false, error: "预览模式不支持语音转写" }), setReasoning: async (l) => ({ ok: true, level: l }),
+    discoverSearch: async (p) => ({ ok: true, items: [{ full_name: "anthropics/skills", name: "skills", owner: "anthropics", desc: "示例：热门技能仓库", stars: 1234, language: "Markdown", updated: "2026-07-01T00:00:00Z", url: "https://github.com/anthropics/skills" }, { full_name: "modelcontextprotocol/servers", name: "servers", owner: "modelcontextprotocol", desc: "示例：MCP 服务器合集", stars: 9876, language: "TypeScript", updated: "2026-07-05T00:00:00Z", url: "https://github.com/modelcontextprotocol/servers" }] }),
+    discoverSkillFiles: async () => ({ ok: true, files: [{ name: "code-review.md", path: "skills/code-review.md" }] }),
+    discoverInstallSkill: async () => ({ ok: true, name: "code-review" }),
+    discoverInstallTool: async () => ({ ok: true, name: "demo", pkg: "demo-mcp" }),
+    listProjects: async () => [],
     listSessions: async () => [], searchSessions: async () => [], resumeSession: async () => null, newSession: async () => ({ id: null }), forkSession: async () => ({ id: "fork" }),
     getSettings: async () => ({}), setSettings: async (p) => p, listSkills: async () => [],
     listModels: async () => ({ current: "预览模型", models: ["预览模型"] }), setModel: async () => null,
@@ -1826,6 +1831,7 @@
     { id: "mcp", grp: "集成", label: "MCP 服务器", icon: '<path d="M4 7h16M4 12h16M4 17h16"/>' },
     { id: "subagents", grp: "集成", label: "子 Agent", icon: '<circle cx="8" cy="9" r="3"/><circle cx="17" cy="14" r="2.5"/><path d="M2 20c0-3 3-5 6-5M13 20c0-2 2-3.5 4-3.5"/>' },
     { id: "agentmarket", grp: "集成", label: "智能体市场", icon: '<path d="M3 9l1-5h16l1 5M4 9v10a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V9M4 9h16M9 13h6"/>' },
+    { id: "discover", grp: "集成", label: "🔥 热门发现", icon: '<path d="M12 2s5 4 5 9a5 5 0 0 1-10 0c0-2 1-3.5 2-4.5C9 8 12 6 12 2z"/><path d="M9.5 20.5h5"/>' },
     { id: "computer", grp: "集成", label: "电脑操控", icon: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/>' },
     { id: "connection", grp: "编码", label: "连接", icon: '<path d="M9 17H7a5 5 0 0 1 0-10h2M15 7h2a5 5 0 0 1 0 10h-2M8 12h8"/>' },
     { id: "git", grp: "编码", label: "Git", icon: '<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7M18 11.5c0 3-4 2.5-6 4.5"/>' },
@@ -2313,6 +2319,74 @@
       }
       divsBox.querySelectorAll(".am-div").forEach((b) => b.addEventListener("click", () => loadDiv(b.dataset.div, b)));
       const first = divsBox.querySelector(".am-div"); if (first) loadDiv(first.dataset.div, first);
+    } else if (setPage === "discover") {
+      // 🔥 热门发现：实时搜 GitHub 各社区的热门「技能」和「工具(MCP)」，一键下载安装。
+      if (!state.dsKind) state.dsKind = "skill";
+      if (!state.dsSort) state.dsSort = "stars";
+      if (!state.dsQuery) state.dsQuery = "";
+      body.innerHTML = '<h1 class="set-title">🔥 热门发现</h1><p class="set-sub">实时搜索 GitHub 各社区的热门<b>技能</b>与<b>工具(MCP)</b>，直接在线安装。技能装进 <code>~/.agent/skills</code>（对话里 <code>/</code> 就能用）；工具装成 MCP 服务器。限流可到「设置→工具」连 GitHub Token 提额。</p>' +
+        '<div class="am-divs">' +
+        '<button class="am-div ds-kind ' + (state.dsKind === "skill" ? "on" : "") + '" data-kind="skill">🧩 技能</button>' +
+        '<button class="am-div ds-kind ' + (state.dsKind === "tool" ? "on" : "") + '" data-kind="tool">🔧 工具 (MCP)</button>' +
+        '<span style="flex:1"></span>' +
+        '<button class="am-div ds-sort ' + (state.dsSort === "stars" ? "on" : "") + '" data-sort="stars">⭐ 最热</button>' +
+        '<button class="am-div ds-sort ' + (state.dsSort === "updated" ? "on" : "") + '" data-sort="updated">🕒 最近更新</button>' +
+        '</div>' +
+        '<div class="mcp-form" style="flex-direction:row;gap:8px;margin-top:10px"><input class="mcp-in" id="dsQ" placeholder="可选：搜关键词（如 pdf、数据库、爬虫…）留空看社区热门" value="' + escapeHtml(state.dsQuery) + '"><button class="pill-mini" id="dsGo">搜索</button></div>' +
+        '<div id="dsBody" style="margin-top:12px"></div>';
+      const dsBody = el("#dsBody", body);
+      async function dsLoad() {
+        dsBody.innerHTML = '<div class="set-sub">正在从 GitHub 搜索热门' + (state.dsKind === "tool" ? "工具" : "技能") + '…</div>';
+        const r = await (api.discoverSearch ? api.discoverSearch({ kind: state.dsKind, sort: state.dsSort, q: state.dsQuery }) : { ok: false });
+        if (!r || !r.ok) { dsBody.innerHTML = '<div class="set-sub" style="color:var(--red)">搜索失败：' + escapeHtml((r && r.error) || "此版本不支持") + "</div>"; return; }
+        if (!r.items.length) { dsBody.innerHTML = '<div class="set-sub">没搜到，换个关键词试试。</div>'; return; }
+        dsBody.innerHTML = '<div class="rows">' + r.items.map((it, i) =>
+          '<div class="row" data-i="' + i + '"><div class="rmain"><div class="rt">' + escapeHtml(it.name) + ' <span class="mtype">⭐ ' + (it.stars >= 1000 ? (it.stars / 1000).toFixed(1) + "k" : it.stars) + '</span>' + (it.language ? '<span class="mtype">' + escapeHtml(it.language) + '</span>' : "") + '</div><div class="rd">' + escapeHtml((it.desc || "（无描述）").slice(0, 120)) + '</div><div class="rd" style="opacity:.6;font-size:11.5px">' + escapeHtml(it.full_name) + '</div></div>' +
+          '<button class="pill-mini ds-open">GitHub</button>' +
+          '<button class="pill-mini ds-inst">' + (state.dsKind === "tool" ? "添加为工具" : "查看并装") + '</button></div>').join("") + "</div>";
+        dsBody.querySelectorAll(".row").forEach((row) => {
+          const it = r.items[+row.dataset.i];
+          el(".ds-open", row).addEventListener("click", () => window.open(it.url, "_blank")); // window.open 被主进程 setWindowOpenHandler 捕获 → 外部浏览器打开
+          el(".ds-inst", row).addEventListener("click", async (e) => {
+            const b = e.currentTarget;
+            if (state.dsKind === "tool") {
+              b.disabled = true; b.textContent = "添加中…";
+              const ir = await api.discoverInstallTool({ fullName: it.full_name });
+              b.disabled = false;
+              if (ir && ir.ok) { b.textContent = "✓ 已加"; b.classList.add("on"); toast("🔧 已添加 MCP 工具「" + ir.name + "」（npx " + ir.pkg + "）"); }
+              else { b.textContent = "添加为工具"; addNotice("装不了：" + ((ir && ir.error) || "未知"), true); if (ir && ir.needsManual) window.open(it.url, "_blank"); }
+            } else {
+              dsPickSkill(it);
+            }
+          });
+        });
+      }
+      // 技能仓库常含多个 .md，先列出让用户挑装。
+      async function dsPickSkill(it) {
+        const fr = await api.discoverSkillFiles(it.full_name);
+        if (!fr || !fr.ok || !fr.files.length) { addNotice("这个仓库没找到可直接装的技能 .md，点「GitHub」去看看结构。", true); window.open(it.url, "_blank"); return; }
+        const ov = document.createElement("div"); ov.className = "modal-overlay";
+        ov.innerHTML = '<div class="modal"><div class="modal-h">从「' + escapeHtml(it.name) + '」安装技能</div><div class="modal-b"><p class="modal-desc">挑要装的技能（每个是一条 <code>/</code> 指令）。</p><div class="rows" id="dsFiles">' +
+          fr.files.map((f, i) => '<div class="row" data-i="' + i + '"><div class="rmain"><div class="rt">' + escapeHtml(f.name.replace(/\.md$/i, "")) + '</div><div class="rd" style="opacity:.6">' + escapeHtml(f.path) + '</div></div><button class="pill-mini ds-fi">安装</button></div>').join("") +
+          '</div></div><div class="modal-f"><button class="btn ghost" data-x>关闭</button></div></div>';
+        document.body.appendChild(ov);
+        const close = () => ov.remove();
+        ov.addEventListener("click", (e) => { if (e.target === ov) close(); });
+        document.addEventListener("keydown", function esc(e) { if (!document.body.contains(ov)) { document.removeEventListener("keydown", esc); return; } if (e.key === "Escape") { close(); document.removeEventListener("keydown", esc); } });
+        el("[data-x]", ov).addEventListener("click", close);
+        ov.querySelectorAll(".row").forEach((row) => el(".ds-fi", row).addEventListener("click", async (e) => {
+          const f = fr.files[+row.dataset.i]; const b = e.currentTarget; b.disabled = true; b.textContent = "安装中…";
+          const ir = await api.discoverInstallSkill({ fullName: it.full_name, path: f.path });
+          b.disabled = false;
+          if (ir && ir.ok) { b.textContent = "✓ 已装"; b.classList.add("on"); state.skills = (await api.listSkills()) || state.skills; toast("🧩 已安装技能「" + ir.name + "」，对话里 / 就能调用"); }
+          else { b.textContent = "安装"; addNotice("安装失败：" + ((ir && ir.error) || ""), true); }
+        }));
+      }
+      body.querySelectorAll(".ds-kind").forEach((b) => b.addEventListener("click", () => { state.dsKind = b.dataset.kind; renderSetBody(); }));
+      body.querySelectorAll(".ds-sort").forEach((b) => b.addEventListener("click", () => { state.dsSort = b.dataset.sort; renderSetBody(); }));
+      el("#dsGo", body).addEventListener("click", () => { state.dsQuery = el("#dsQ", body).value.trim(); dsLoad(); });
+      el("#dsQ", body).addEventListener("keydown", (e) => { if (e.key === "Enter") { state.dsQuery = e.currentTarget.value.trim(); dsLoad(); } });
+      dsLoad();
     } else if (setPage === "github") {
       // GitHub 面板：连接状态 + 新建仓库 + 我的仓库（改公开私有 / 上传当前项目）+ 一键上传当前项目。
       const gh = (await (api.getGithubStatus ? api.getGithubStatus() : { connected: false })) || { connected: false };
