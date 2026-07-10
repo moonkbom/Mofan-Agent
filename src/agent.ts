@@ -437,16 +437,21 @@ export class Agent {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        yield { type: "finish", reason: "error", loops: loop, error: msg };
-        // 错误时保留已完成回合：若 contents 以 user 结尾（本轮已有工具结果或用户输入），
-        // 补一个 model 错误占位消息再落库，避免下一轮 user-user 连续，同时保留上下文。
-        // 若 contents 已以 model 结尾（不应发生在 error 分支，防御性处理），直接落库。
+        // 用户点了停止/暂停 → fetch 抛 AbortError（"This operation was aborted"）。这是主动中断，不是出错，
+        // 按 aborted 上报（界面显示「已中断」而非吓人的红色报错）。
+        const wasAborted =
+          signal?.aborted || (err instanceof Error && err.name === "AbortError") || /aborted|中断/i.test(msg);
+        if (wasAborted) yield { type: "finish", reason: "aborted", loops: loop };
+        else yield { type: "finish", reason: "error", loops: loop, error: msg };
+        // 错误/中断时保留已完成回合：若 contents 以 user 结尾（本轮已有工具结果或用户输入），
+        // 补一个 model 占位消息再落库，避免下一轮 user-user 连续，同时保留上下文。
+        // 若 contents 已以 model 结尾（不应发生在此分支，防御性处理），直接落库。
         const last = contents[contents.length - 1];
         if (last && last.role === "user") {
           currentChars = this.appendNoticeAndCommit(
             contents,
             currentChars,
-            `（模型调用出错：${msg}）`,
+            wasAborted ? "（本轮被用户中断）" : `（模型调用出错：${msg}）`,
           );
         } else {
           this.commitHistory(contents, currentChars);

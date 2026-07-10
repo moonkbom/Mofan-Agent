@@ -1400,7 +1400,12 @@
       case "tool_result": hideThinking(); lastToolFailed = ev.ok === false; if (ev.name !== "updatePlan") finishToolRow(ev.name, ev.ok, ev.output); showThinking("思考中…"); setPhase(lastToolFailed ? "fixing" : "thinking"); break;
       case "engine": state.engine = ev.who === "api" ? ev : null; paintComposerMeta(); break;
       case "notice": hideThinking(); if (!/^（已达最大思考循环数/.test(ev.text || "")) addNotice(ev.text); break;
-      case "finish": hideThinking(); flushPaint(); syncSend(); setPhase(ev.reason === "final" ? "done" : null); setTimeout(() => { const c = $("phaseChip"); if (c && c.classList.contains("done")) setPhase(null); }, 2600); if (ev.reason === "error") addNotice("出错：" + (ev.error || "未知错误"), true); else if (ev.reason === "aborted") { addNotice("已中断"); if (state.queue.length) { state.qPaused = true; renderQueue(); } } else if (ev.reason === "max_loops") addContinueNotice(ev.loops || 50); break;
+      case "finish": { hideThinking(); flushPaint(); syncSend(); setPhase(ev.reason === "final" ? "done" : null); setTimeout(() => { const c = $("phaseChip"); if (c && c.classList.contains("done")) setPhase(null); }, 2600);
+        // 兜底：个别路径把用户中断包装成 error（如 "This operation was aborted"）——按中断显示，别吓用户。
+        const isAbortErr = ev.reason === "error" && /abort|中断/i.test(String(ev.error || ""));
+        if (ev.reason === "error" && !isAbortErr) addNotice("出错：" + (ev.error || "未知错误"), true);
+        else if (ev.reason === "aborted" || isAbortErr) { addNotice("⏸ 已停止（你点了停止/暂停）"); if (state.queue.length) { state.qPaused = true; renderQueue(); } }
+        else if (ev.reason === "max_loops") addContinueNotice(ev.loops || 50); break; }
     }
   });
   api.onDone((ctx) => {
