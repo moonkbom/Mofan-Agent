@@ -11,6 +11,7 @@
     discoverSkillFiles: async () => ({ ok: true, files: [{ name: "code-review.md", path: "skills/code-review.md" }] }),
     discoverInstallSkill: async () => ({ ok: true, name: "code-review" }),
     discoverInstallTool: async () => ({ ok: true, name: "demo", pkg: "demo-mcp" }),
+    adVisualReview: async () => ({ ok: false, skipped: true, reason: "预览模式" }),
     listProjects: async () => [],
     listSessions: async () => [], searchSessions: async () => [], resumeSession: async () => null, newSession: async () => ({ id: null }), forkSession: async () => ({ id: "fork" }),
     getSettings: async () => ({}), setSettings: async (p) => p, listSkills: async () => [],
@@ -687,15 +688,15 @@
       // 二次开发：在【现有项目】上新增/改进功能，先摸清现状，不新建骨架、不破坏原有功能。
       if (ad.stage === 0) return "这是在【现有项目】上做二次开发，以下是需求访谈结果：\n\n" + ad.spec + "\n\n请把要新增/改进的功能整理成一份《新增需求》写入 docs/新增需求.md，包含：要做什么、为什么、涉及现有项目的哪些部分、验收标准。本阶段只写文档，不改代码。" + AD_RULES;
       if (ad.stage === 1) return "通读当前这个【现有项目】的代码：技术栈与依赖、目录结构与核心模块职责、命名与架构约定、代码风格。把这些梳理成《现状梳理》写入 docs/现状梳理.md，并指出新增功能应接入到哪里。本阶段只调研 + 写文档，不改代码、不搭新骨架（项目已存在）。" + AD_RULES;
-      if (ad.stage === 2) return "读 docs/新增需求.md 和 docs/现状梳理.md，把新增开发工作拆成有序里程碑清单写入 docs/开发计划.md：每行一项，格式「- [ ] 编号 标题：做什么，怎么验证」；按依赖顺序排列；每项小到一轮能完成并验证；务必复用现有模块、遵循现有约定，不重复造轮子；最后一项固定为「- [ ] 整体联调自测（含回归：不破坏原有功能）」。本阶段只写计划。" + AD_RULES;
-      if (ad.stage === 3) return "打开 docs/开发计划.md，找到最靠前的未勾选项（- [ ]），只完成这一项：严格遵循现有代码的结构、风格与约定，复用已有模块，不破坏现有功能；实际运行验证通过后把该项勾成 - [x]，再 git commit 本项改动。只做这一项，做完即收尾。" + AD_RULES;
-      return "里程碑已全部完成，做整体验收：1) 跑完整构建和全部测试（含原有测试，确认没破坏原有功能）；2) 实际启动应用，把《新增需求》逐条实测；3) 结果写入 docs/验收报告.md；4) git commit 收尾。" + AD_RULES;
+      if (ad.stage === 2) return "读 docs/新增需求.md 和 docs/现状梳理.md，把新增开发工作拆成有序里程碑清单写入 docs/开发计划.md：每行一项，格式「- [ ] 编号 标题：做什么，怎么验证」；按依赖顺序排列；每项小到一轮能完成并验证；务必复用现有模块、遵循现有约定，不重复造轮子；若新增功能含界面，必须包含体验完整性项（空状态/加载态/错误态/响应式，与现有风格一致）；最后一项固定为「- [ ] 整体联调自测（含回归：不破坏原有功能）」。本阶段只写计划。" + AD_RULES;
+      if (ad.stage === 3) return "打开 docs/开发计划.md，找到最靠前的未勾选项（- [ ]），只完成这一项：严格遵循现有代码的结构、风格与约定，复用已有模块，不破坏现有功能；项目若配了 lint/类型检查/测试，必须全部通过；实际运行验证通过后把该项勾成 - [x]，再 git commit 本项改动。只做这一项，做完即收尾。" + AD_RULES;
+      return "里程碑已全部完成，做整体验收：1) 跑完整构建和全部测试（含原有测试，确认没破坏原有功能）；2) 实际启动应用，把《新增需求》逐条实测；3) 结果写入 docs/验收报告.md；4) 若发现【必须修】的问题（功能坏了/回归/明显缺陷），把每个问题作为新的未勾选项追加到 docs/开发计划.md 末尾（格式「- [ ] 验收修复：问题描述，怎么验证」），本阶段不修，只登记；5) git commit 收尾。" + AD_RULES;
     }
     if (ad.stage === 0) return "这是一个全自动开发项目，以下是需求访谈结果：\n\n" + ad.spec + "\n\n请整理成一份完整的《需求书》写入 docs/需求书.md，包含：一句话定位、目标用户、功能清单（P0/P1/P2 分级）、页面或模块划分、数据与存储方案、验收标准。本阶段只写文档，不写代码。" + AD_RULES;
-    if (ad.stage === 1) return "读 docs/需求书.md，确定技术方案并搭好可运行的项目骨架。" + (ad.hint ? "\n" + ad.hint : "") + "\n要求：git init 并完成首次提交；安装依赖；建好目录结构和最小可运行入口；把「怎么安装/运行/构建」写进 README.md；最后实际跑一次构建或启动命令，确认骨架真的能跑。" + AD_RULES;
-    if (ad.stage === 2) return "读 docs/需求书.md 和当前项目结构，把剩余全部开发工作拆成有序的里程碑清单写入 docs/开发计划.md：每行一项，格式「- [ ] 编号 标题：做什么，怎么验证」；按依赖顺序排列、P0 靠前；每项要小到一轮就能完成并验证；最后一项固定为「- [ ] 整体联调自测」。本阶段只写计划，不开始实现。" + AD_RULES;
-    if (ad.stage === 3) return "打开 docs/开发计划.md，找到最靠前的未勾选项（- [ ]），只完成这一项：对照需求书实现它，实际运行验证通过后把该项勾成 - [x]，然后 git commit 本项改动。只做这一项，做完即收尾。" + AD_RULES;
-    return "开发计划的里程碑已全部完成，现在做整体验收：1) 跑完整构建和全部测试；2) 实际启动应用，把需求书里的 P0 功能逐条实测；3) 把结果写入 docs/验收报告.md（完成了什么、每项怎么验证的、已知限制、后续建议）；4) 确保 README.md 有零基础也能照做的运行步骤；5) git commit 收尾。" + AD_RULES;
+    if (ad.stage === 1) return "读 docs/需求书.md，确定技术方案并搭好可运行的项目骨架。" + (ad.hint ? "\n" + ad.hint : "") + "\n要求：git init 并完成首次提交；安装依赖；建好目录结构和最小可运行入口；配好工程化底座——代码检查(lint)、格式化、类型检查（用 TS 则 strict）、测试脚手架 + 至少 1 个冒烟测试，并把这些写成 package.json scripts（或等价物）；把「怎么安装/运行/构建/检查」写进 README.md；最后实际跑一次构建或启动命令 + 一次 lint/测试，确认骨架和质量门都真的能跑。" + AD_RULES;
+    if (ad.stage === 2) return "读 docs/需求书.md、docs/项目蓝图.md 和当前项目结构，把剩余全部开发工作拆成有序的里程碑清单写入 docs/开发计划.md：每行一项，格式「- [ ] 编号 标题：做什么，怎么验证」；按依赖顺序排列、P0 靠前；每项要小到一轮就能完成并验证；必须包含蓝图【体验完整性清单】里的每一条（空状态/加载态/错误态/移动端响应式/键盘可达/交互反馈——各自成项或并入相关功能项，不许漏）；最后两项固定为「- [ ] 体验完整性自查（对照蓝图清单逐条过）」和「- [ ] 整体联调自测」。本阶段只写计划，不开始实现。" + AD_RULES;
+    if (ad.stage === 3) return "打开 docs/开发计划.md，找到最靠前的未勾选项（- [ ]），只完成这一项：对照需求书和 docs/项目蓝图.md 的设计系统实现它（配色/字号/间距/组件样式必须用蓝图的设计令牌，不许随手写样式）；lint/类型检查/测试必须全绿；实际运行验证通过后把该项勾成 - [x]，然后 git commit 本项改动。只做这一项，做完即收尾。" + AD_RULES;
+    return "开发计划的里程碑已全部完成，现在做整体验收：1) 跑完整构建、全部测试、lint 和类型检查（必须全绿）；2) 实际启动应用，把需求书里的 P0 功能逐条实测，并对照蓝图【体验完整性清单】逐条检查（空态/加载态/错误态/响应式/键盘/反馈）；3) 把结果写入 docs/验收报告.md（完成了什么、每项怎么验证的、已知限制、后续建议）；4) 若发现【必须修】的问题（功能坏了/清单缺项/明显缺陷），把每个问题作为新的未勾选项追加到 docs/开发计划.md 末尾（格式「- [ ] 验收修复：问题描述，怎么验证」），本阶段不修，只登记；5) 确保 README.md 有零基础也能照做的运行步骤；6) git commit 收尾。" + AD_RULES;
   }
   function adSave() { try { if (state.autodev) localStorage.setItem("autodev", JSON.stringify(Object.assign({}, state.autodev, { cwd: state.cwd }))); else localStorage.removeItem("autodev"); } catch (e) { console.warn("agent-ui", e); } }
   function adBar() {
@@ -726,7 +727,7 @@
   async function adRefreshCurItem() {
     const ad = state.autodev; if (!ad || ad.stage !== 3) return;
     try {
-      const r = await api.readProjectFile("docs/开发计划.md");
+      const r = await api.readProjectFile("docs/开发计划.md", ad.dir || undefined);
       if (r && r.ok && r.content) {
         ad.curItem = adItemName(r.content);
         ad.leftN = (r.content.match(/^\s*[-*] \[ \]/gm) || []).length;
@@ -741,17 +742,18 @@
     if (ad && ad.prevPerm && ad.prevPerm !== "full") { state.permMode = ad.prevPerm; api.setSettings({ permMode: ad.prevPerm }); paintComposerMeta(); }
     if (msg) addNotice(msg);
   }
-  function adKick() {
+  function adKick(customPrompt) {
     const ad = state.autodev; if (!ad || ad.paused) return;
     adBar();
     if (ad.stage === 3) adRefreshCurItem(); // 阶段3：把横幅刷成真实的「当前计划项 · 剩 N 项」
     const dir = ad.dir || state.cwd; // 全自动开发始终跑在它自己的项目，哪怕用户切去看别的项目
+    const prompt = customPrompt || adPrompt(ad); // customPrompt：视觉走查修复等插入任务，不改阶段
     // 自动开发绑定到「第一次运行时那个对话」（run_started 里绑 ad.convId），之后所有阶段一直复用同一个对话，
     // 不再每步新建对话；切走了就在那个对话里后台续跑（事件按 convId 过滤，绝不串进你当前看的对话）。
-    if (!ad.convId || ad.convId === state.activeConv) { doSend._dir = dir; try { doSend(adPrompt(ad)); } finally { doSend._dir = null; } }
+    if (!ad.convId || ad.convId === state.activeConv) { doSend._dir = dir; try { doSend(prompt); } finally { doSend._dir = null; } }
     else {
       state.runningConvs.add(ad.convId); renderConvs();
-      api.run(adPrompt(ad), "chat", "full", ad.convId, undefined, dir);
+      api.run(prompt, "chat", "full", ad.convId, undefined, dir);
     }
   }
   async function adAdvance(reason) {
@@ -771,12 +773,37 @@
     if (ad.stage < 3) { ad.stage++; ad.iter = 0; adSave(); adKick(); return; }
     if (ad.stage === 3) {
       ad.iter++;
-      const r = await api.readProjectFile("docs/开发计划.md");
+      const r = await api.readProjectFile("docs/开发计划.md", ad.dir || undefined);
       if (!r || !r.ok) { ad.paused = true; adSave(); adBar(); addNotice("读不到 docs/开发计划.md，自动开发已暂停（点「继续」重试）。", true); return; }
       const left = (r.content.match(/^\s*[-*] \[ \]/gm) || []).length;
       if (left > 0 && ad.iter >= AD_CAP) { ad.paused = true; adSave(); adBar(); addNotice("里程碑循环已达 " + AD_CAP + " 次上限，先暂停。点「继续」接着跑。", true); return; }
       if (left > 0) { adSave(); adKick(); return; }
+      // 里程碑全勾完 → 视觉走查（审查模型看截图挑质感问题，最多 2 轮），过了才进验收。
+      if (api.adVisualReview && (ad.vr || 0) < 2) {
+        addNotice("👁 里程碑完成，视觉走查中（截图给审查模型看质感）…");
+        let vr = null; try { vr = await api.adVisualReview(ad.dir || state.cwd); } catch (e) { console.warn("agent-ui", e); }
+        if (vr && vr.ok && !vr.pass && vr.text) {
+          ad.vr = (ad.vr || 0) + 1; adSave();
+          addNotice("🎨 视觉走查（" + (vr.by || "审查模型") + "）发现质感问题，自动修复（第 " + ad.vr + "/2 轮）…");
+          adKick("视觉走查（设计评审看了页面截图）发现以下必须修的问题，逐条修复：\n\n" + vr.text + "\n\n要求：修复时严格用 docs/项目蓝图.md 的设计令牌；改完实际打开页面确认效果，然后 git commit。只修这些问题，修完即收尾。" + AD_RULES);
+          return;
+        }
+        if (vr && vr.ok && vr.pass) addNotice("✅ 视觉走查通过（" + (vr.by || "审查模型") + "）：质感达标。");
+        else if (vr && vr.skipped && !ad.vrNoted) { ad.vrNoted = 1; addNotice("视觉走查跳过：" + (vr.reason || "不适用") + "。"); }
+      }
       ad.stage = 4; adSave(); adKick(); return;
+    }
+    // 阶段4（验收）完成：验收若登记了「验收修复」未勾选项 → 自动返工回阶段3（最多 2 轮），修完再验。
+    {
+      const r4 = await api.readProjectFile("docs/开发计划.md", ad.dir || undefined);
+      const left4 = r4 && r4.ok ? (r4.content.match(/^\s*[-*] \[ \]/gm) || []).length : 0;
+      if (left4 > 0 && (ad.acceptRounds || 0) < 2) {
+        ad.acceptRounds = (ad.acceptRounds || 0) + 1;
+        ad.stage = 3; adSave();
+        addNotice("🔁 验收发现 " + left4 + " 个必须修的问题，自动返工（第 " + ad.acceptRounds + "/2 轮）…");
+        adKick(); return;
+      }
+      if (left4 > 0) addNotice("⚠ 验收仍有 " + left4 + " 个未修项（已达返工上限），详见 docs/开发计划.md 和验收报告。", true);
     }
     adFinish("🎉 全自动开发完成！请做最终人工验收：docs/验收报告.md 写了做了什么、每项怎么验证；README.md 有运行步骤。打开项目试用吧。");
   }

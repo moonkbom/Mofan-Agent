@@ -1693,8 +1693,9 @@ const BLUEPRINT_SYSTEM = [
   "【先质疑、再简化（最重要）】动手定架构前，先质疑需求本身：哪些是真正必要的、哪些是想当然堆上去的？能砍就砍、能合并就合并，用尽量少的模块/依赖/代码达成目标——宁可少做也别过度设计。把删剩下的、真正必要的东西，才写进下面的架构。",
   "必须包含两大块：",
   "【一、技术架构】1) 技术/框架选型（已有项目则沿用）；2) 目录与模块划分、各自职责；3) 关键实现要点与常见坑（如 .ts 里不能写 JSX 要用 .tsx、状态管理、鉴权流程等）；4) 每步如何验证。",
-  "【二、设计系统（决定成品档次，务必具体）】5) 视觉风格定位（一句话，如“现代科技感、留白克制、参考 Linear/Vercel”）；6) 配色（主色/背景/文字的具体色值或方向）；7) 字体与字号层级；8) 间距/圆角/阴影规范；9) 组件风格（按钮/输入框/卡片的统一样式）；10) 必做的精致细节（hover/focus/loading/空状态/响应式/过渡动画）。",
-  "要求：给方向与规范，不要写完整代码（可给关键类名/结构示意）；用清晰中文编号；宁可写足也别含糊——这份蓝图直接决定成品是“能用”还是“高级”。",
+  "【二、设计系统（决定成品档次，必须给出可直接抄的具体值，不许只给“方向”）】5) 视觉风格定位（一句话，如“现代科技感、留白克制、参考 Linear/Vercel”）；6) 设计令牌（写死具体值）：完整色板（主色/辅色/背景层次/文字层级/语义色的十六进制色值；明暗两套）、字号阶梯（如 12/13.5/15/18/24/32）与字重、间距尺度（如 4/8/12/16/24/32）、圆角分级、阴影分级；严禁默认浏览器蓝、severe 禁止 Bootstrap 默认风、禁止五颜六色乱堆；7) 组件规范（按钮/输入框/卡片/弹窗的统一样式，含 hover/active/disabled 三态）；8) 动效规范（过渡时长/缓动，克制、统一）。",
+  "【三、体验完整性清单（工业级底线，逐条列出、后续会变成开发计划里必须完成的项）】页面必须覆盖：空状态（无数据时的引导，不是白屏）、加载态（骨架屏或 loading）、错误态（出错提示+重试）、移动端响应式（≥1 个断点真实可用）、键盘可达（focus 可见）、所有交互有即时反馈。按本项目实际列出具体要做的条目。",
+  "要求：给规范与具体值，不要写完整代码（可给关键类名/结构示意）；用清晰中文编号；宁可写足也别含糊——这份蓝图直接决定成品是“能用”还是“高级”。",
 ].join("\n");
 // 生成项目蓝图（失败抛错，由上层决定重试/提示）。
 async function runBlueprint(planner, task, projectCtx) {
@@ -1702,6 +1703,51 @@ async function runBlueprint(planner, task, projectCtx) {
   const resp = await planner.llm.generate(contents, [], BLUEPRINT_SYSTEM);
   return (resp.candidates?.[0]?.content?.parts || []).map((p) => (typeof p.text === "string" ? p.text : "")).join("").trim();
 }
+// ── 视觉走查：离屏打开项目页面截图（桌面+移动两档），发给「能看图」的审查模型当设计评审 ──
+// 让审查员从「只读 diff 的瞎子」变成真的看见成品长什么样——质感问题（间距乱/层级平/默认蓝/无反馈）只有看图才抓得住。
+async function captureProjectShots(cwd) {
+  const entry = path.join(cwd, "index.html");
+  if (!fs.existsSync(entry)) return null; // V1 只支持根目录 index.html 的网页项目；其他类型先跳过
+  const { BrowserWindow: BW } = require("electron");
+  const win2 = new BW({ show: false, width: 1280, height: 800, webPreferences: { offscreen: true, sandbox: true } });
+  try {
+    const load = () => new Promise((res, rej) => {
+      const to = setTimeout(() => rej(new Error("页面加载超时")), 15000);
+      win2.webContents.once("did-finish-load", () => { clearTimeout(to); setTimeout(res, 1200); }); // 多等 1.2s 让字体/动画就位
+      win2.loadFile(entry).catch((e) => { clearTimeout(to); rej(e); });
+    });
+    await load();
+    const shots = [];
+    const snap = async () => (await win2.webContents.capturePage()).toPNG().toString("base64");
+    shots.push({ label: "桌面 1280 宽", data: await snap() });
+    win2.setSize(390, 844); await new Promise((r) => setTimeout(r, 900)); // 移动断点重排
+    shots.push({ label: "移动 390 宽", data: await snap() });
+    return shots;
+  } finally { try { win2.destroy(); } catch (e2) { logErr("visual", e2); } }
+}
+const VISUAL_REVIEW_SYSTEM = [
+  "你是资深产品设计评审。给你一个项目的界面截图（桌面宽度 + 移动宽度），对照工业级标准挑【必须修】的问题：",
+  "视觉层级是否清晰、间距是否成体系（而非忽大忽小）、配色是否统一克制（默认浏览器蓝/Bootstrap 默认风=直接不合格）、字号层级、组件质感（按钮/输入框/卡片是否精致统一）、留白、移动端是否真实可用（溢出/挤压/字太小）、空态与加载态是否可见。",
+  "输出要求：每行一个问题，格式「位置：问题 → 具体怎么改（给具体值，如色值/px）」；只挑真问题，最多 8 条，按严重度排序；整体已达工业级水准则只输出 PASS。",
+].join("\n");
+ipcMain.handle("ad-visual-review", async (_e, dir) => {
+  try {
+    const cwd = dir && fs.existsSync(String(dir)) ? String(dir) : currentCwd; // 走查 autodev 自己的项目目录（可能在后台跑）
+    if (!store.settings.reviewerProfile) return { ok: false, skipped: true, reason: "没配审查模型" };
+    const shots = await captureProjectShots(cwd);
+    if (!shots) return { ok: false, skipped: true, reason: "项目根目录没有 index.html（非静态网页项目），视觉走查跳过" };
+    const r = await buildProfileLLM(store.settings.reviewerProfile);
+    if (!r) return { ok: false, skipped: true, reason: "审查模型连接不可用" };
+    const parts = [{ text: "项目《" + (path.basename(cwd) || "当前项目") + "》的界面截图，请按标准评审：" }];
+    for (const s of shots) { parts.push({ text: "【" + s.label + "】" }); parts.push({ inlineData: { mimeType: "image/png", data: s.data } }); }
+    let resp;
+    try { resp = await r.llm.generate([{ role: "user", parts }], [], VISUAL_REVIEW_SYSTEM); }
+    catch (e2) { return { ok: false, skipped: true, reason: "审查模型不支持看图或调用失败：" + String((e2 && e2.message) || e2).slice(0, 120) }; }
+    const text = (resp.candidates?.[0]?.content?.parts || []).map((p) => (typeof p.text === "string" ? p.text : "")).join("").trim();
+    const pass = /^pass\b/i.test(text) || text === "PASS" || text.length === 0;
+    return { ok: true, pass, text, by: r.name };
+  } catch (e) { logErr("visualReview", e); return { ok: false, skipped: true, reason: String((e && e.message) || e).slice(0, 160) }; }
+});
 function blueprintPath(cwd) { return path.join(cwd, "docs", "项目蓝图.md"); } // 可见文件（和需求书/开发计划并列），用户能直接看
 function oldBlueprintPath(cwd) { return path.join(cwd, "docs", ".mofan-blueprint.md"); } // 旧的隐藏文件（兼容读取+迁移）
 function readBlueprint(cwd) {
@@ -2303,10 +2349,12 @@ ipcMain.handle("reveal-file", (_e, rel) => {
   } catch (e2) { logErr("main", e2); return { ok: false }; }
 });
 
-ipcMain.handle("read-project-file", async (_e, rel) => {
+ipcMain.handle("read-project-file", async (_e, rel, baseDir) => {
   try {
-    const abs = path.resolve(currentCwd, String(rel || ""));
-    if (abs !== currentCwd && !abs.startsWith(currentCwd + path.sep)) return { ok: false, error: "越出项目目录" };
+    // baseDir：可选的项目根（须为已存在目录）。autodev 后台跑在自己的项目时传 ad.dir，避免按用户正在看的项目误读。
+    const root = baseDir && fs.existsSync(String(baseDir)) && fs.statSync(String(baseDir)).isDirectory() ? String(baseDir) : currentCwd;
+    const abs = path.resolve(root, String(rel || ""));
+    if (abs !== root && !abs.startsWith(root + path.sep)) return { ok: false, error: "越出项目目录" };
     const st = fs.statSync(abs);
     if (!st.isFile()) return { ok: false, error: "不是文件" };
     if (st.size > 300 * 1024) return { ok: false, error: "文件过大（>300KB），请在编辑器中打开" };
