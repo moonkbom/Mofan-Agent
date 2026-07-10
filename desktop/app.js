@@ -560,7 +560,7 @@
     const inp = el(".modal-in", ov); setTimeout(() => inp.focus(), 0);
     const close = () => ov.remove();
     ov.addEventListener("click", (e) => { if (e.target === ov) close(); });
-    document.addEventListener("keydown", function esc(e) { if (e.key === "Escape") { close(); document.removeEventListener("keydown", esc); } });
+    document.addEventListener("keydown", function esc(e) { if (!document.body.contains(ov)) { document.removeEventListener("keydown", esc); return; } if (e.key === "Escape") { close(); document.removeEventListener("keydown", esc); } });
     const go = async () => { const t = inp.value.trim(); close(); const r = await api.compactContext(t || undefined); addNotice("已压缩当前对话：" + r.before + " 条 → " + r.after + " 条" + (t ? "（已按你的要求重点保留）" : "")); };
     el("[data-x]", ov).addEventListener("click", close);
     el("[data-go]", ov).addEventListener("click", go);
@@ -858,7 +858,7 @@
     const ta = el(".modal-ta", ov); ta.value = state.goal || ""; setTimeout(() => { ta.focus(); }, 0);
     const close = () => ov.remove();
     ov.addEventListener("click", (e) => { if (e.target === ov) close(); });
-    document.addEventListener("keydown", function esc(e) { if (e.key === "Escape") { close(); document.removeEventListener("keydown", esc); } });
+    document.addEventListener("keydown", function esc(e) { if (!document.body.contains(ov)) { document.removeEventListener("keydown", esc); return; } if (e.key === "Escape") { close(); document.removeEventListener("keydown", esc); } });
     el("[data-x]", ov).addEventListener("click", close);
     el("[data-save]", ov).addEventListener("click", async () => { state.goal = ta.value.trim(); await api.setGoal(state.goal); close(); renderTopbar(); });
   }
@@ -1408,7 +1408,7 @@
     document.body.appendChild(ov);
     const close = () => ov.remove();
     ov.addEventListener("click", (e) => { if (e.target === ov) close(); });
-    document.addEventListener("keydown", function esc(e) { if (e.key === "Escape") { close(); document.removeEventListener("keydown", esc); } });
+    document.addEventListener("keydown", function esc(e) { if (!document.body.contains(ov)) { document.removeEventListener("keydown", esc); return; } if (e.key === "Escape") { close(); document.removeEventListener("keydown", esc); } });
     el("[data-x]", ov).addEventListener("click", close);
     el("[data-go]", ov).addEventListener("click", async () => {
       close();
@@ -2550,7 +2550,7 @@
     const inp = el(".modal-in", ov); inp.value = cur; setTimeout(() => { inp.focus(); inp.select(); }, 0);
     const close = () => ov.remove();
     ov.addEventListener("click", (e) => { if (e.target === ov) close(); });
-    document.addEventListener("keydown", function esc(e) { if (e.key === "Escape") { close(); document.removeEventListener("keydown", esc); } });
+    document.addEventListener("keydown", function esc(e) { if (!document.body.contains(ov)) { document.removeEventListener("keydown", esc); return; } if (e.key === "Escape") { close(); document.removeEventListener("keydown", esc); } });
     const save = async () => { const t = inp.value.trim(); if (t && state.activeConv) { await api.renameSession(state.activeConv, t); await refreshConvs(); renderTopbar(); } close(); };
     el("[data-x]", ov).addEventListener("click", close);
     el("[data-save]", ov).addEventListener("click", save);
@@ -2564,7 +2564,7 @@
     let timer = null, openId = null, procs = [];
     const close = () => { if (timer) clearInterval(timer); ov.remove(); };
     ov.addEventListener("click", (e) => { if (e.target === ov) close(); });
-    document.addEventListener("keydown", function esc(e) { if (e.key === "Escape") { close(); document.removeEventListener("keydown", esc); } });
+    document.addEventListener("keydown", function esc(e) { if (!document.body.contains(ov)) { document.removeEventListener("keydown", esc); return; } if (e.key === "Escape") { close(); document.removeEventListener("keydown", esc); } });
     function rowHtml(p) {
       const running = !p.done;
       const badge = running

@@ -116,10 +116,18 @@
   body.codex .c-item mark { background: rgba(138,180,248,.28); color: #d3e3fd; }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
-  body { font: 15px/1.6 -apple-system, "PingFang SC", "Segoe UI", system-ui, sans-serif; color: var(--text); background: var(--bg); overflow: hidden; -webkit-font-smoothing: antialiased; }
+  body { font: 15px/1.6 -apple-system, "PingFang SC", "Segoe UI", system-ui, sans-serif; color: var(--text); background: var(--bg); overflow: hidden; -webkit-font-smoothing: antialiased;
+    /* 派生变量：跟随当前主题的 --link/--panel（在 body 上解析，故各主题自动生效）。补上原先用到却从未定义的 --accent / --surface。 */
+    --accent: var(--link); --surface: var(--panel); }
   button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; padding: 0; }
   input, textarea { font: inherit; }
   svg { display: block; }
+  /* 无障碍：键盘操作时给可聚焦元素清晰焦点环（鼠标点击不显示，靠 :focus-visible） */
+  button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:focus-visible, a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+  /* 无障碍：尊重系统「减少动态效果」，晕动症用户几乎关闭动画/过渡 */
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+  }
   ::-webkit-scrollbar { width: 9px; height: 9px; }
   ::-webkit-scrollbar-thumb { background: rgba(255,255,255,.12); border-radius: 9px; border: 2px solid transparent; background-clip: content-box; }
   ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,.2); background-clip: content-box; }
