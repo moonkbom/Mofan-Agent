@@ -58,13 +58,17 @@
     queue: [], qPaused: false, runningConvs: new Set(), viewDirty: false, hiddenUserTurns: 0,
     sideMode: "convs", // 左栏内容：convs=对话列表 | files=文件树（Codex 左栏 File Explorer）
     mcpPrompts: [],
+    drafts: {}, // 每个对话/主页的输入框草稿（切走再切回来不丢）
   };
+  // 草稿键：按当前视图（对话/主页）分开存，切对话互不覆盖。
+  const draftKey = () => state.activeConv || "__home__";
   // 多任务并行：按对话判断运行状态（一个对话至多一个任务，不同对话可同时跑）。
   const isConvRunning = (id) => !!id && state.runningConvs.has(id);
   const anyRunning = () => state.runningConvs.size > 0;
   const activeRunning = () => isConvRunning(state.activeConv);
-  // 全自动开发正在「本项目」跑（未暂停）——即使运行对话与当前视图暂时对不齐，也据此把发送键显示成「运行中」。
-  const adBusy = () => !!(state.autodev && !state.autodev.paused && state.autodev.dir === state.cwd);
+  // 全自动开发「就在你当前看的这个对话里」跑（未暂停）→ 发送键显示运行中。
+  // 只按「对话」判，不按项目——否则同项目下所有对话(含新对话)都被标成运行中，导致跑着时开不了第二个对话。
+  const adBusy = () => !!(state.autodev && !state.autodev.paused && state.autodev.convId && state.autodev.convId === state.activeConv);
   let attSeq = 0;
   const PERM = {
     default: { label: "默认", desc: "改动前征求你同意", warn: false },
@@ -116,11 +120,14 @@
     const inst = { host, ta, send, perm, model, ctxRow, attRow };
     ta.addEventListener("input", () => {
       ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 220) + "px"; syncSend(); updateAutocomplete(inst);
+      state.drafts[draftKey()] = ta.value; // 存草稿（切走再切回来不丢）
       // # 开头 = 记忆模式提示（对标 Claude Code）
       const mem = /^#\s*/.test(ta.value) && ta.value.trim() !== "";
       const hn = el(".hint-normal", host), hm = el(".hint-mem", host);
       if (hn && hm) { hn.style.display = mem ? "none" : ""; hm.style.display = mem ? "" : "none"; }
     });
+    // 建好输入框时恢复本视图的草稿（切走再切回来不丢）
+    { const d = state.drafts[draftKey()]; if (d) { ta.value = d; setTimeout(() => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 220) + "px"; syncSend(); }, 0); } }
     // 粘贴：图片 → 图片附件（多模态）；长文本/日志 → 折叠成附件卡（避免刷屏，仿 Codex/ChatGPT）。
     ta.addEventListener("paste", (e) => {
       const items = (e.clipboardData && e.clipboardData.items) || [];
@@ -270,15 +277,16 @@
   }
   // 图片附件：随消息走多模态通道（需当前模型支持视觉，如 oMLX 上的 VL 模型）。
   function addImageAttachment(mime, data, name) {
-    state.attachments.push({ id: ++attSeq, kind: name || "图片", image: true, mime, data, kb: Math.max(1, Math.round((data.length * 3) / 4 / 1024)) });
+    const isVideo = /^video\//.test(String(mime || ""));
+    state.attachments.push({ id: ++attSeq, kind: name || (isVideo ? "视频" : "图片"), image: true, video: isVideo, mime, data, kb: Math.max(1, Math.round((data.length * 3) / 4 / 1024)) });
     renderAttachments();
   }
   function removeAttachment(id) { state.attachments = state.attachments.filter((a) => a.id !== id); renderAttachments(); }
   function renderAttachments() {
     const atts = state.attachments;
     const html = atts.map((a) =>
-      '<div class="att-chip"><span class="ai">' + (a.image ? "🖼️" : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M13 2v6h6M6 2h8l6 6v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z"/></svg>') + '</span>' +
-      '<div class="am"><div class="at">' + escapeHtml(a.kind) + '</div><div class="ad">' + (a.image ? "图片 · " + a.kb + " KB" : a.lines + " 行 · " + a.chars + " 字符") + '</div></div>' +
+      '<div class="att-chip"><span class="ai">' + (a.video ? "🎬" : a.image ? "🖼️" : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M13 2v6h6M6 2h8l6 6v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z"/></svg>') + '</span>' +
+      '<div class="am"><div class="at">' + escapeHtml(a.kind) + '</div><div class="ad">' + (a.image ? (a.video ? "视频 · " : "图片 · ") + a.kb + " KB" : a.lines + " 行 · " + a.chars + " 字符") + '</div></div>' +
       '<button class="ax" data-att="' + a.id + '" title="移除"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>').join("");
     for (const c of composers) {
       c.attRow.innerHTML = html; c.attRow.style.display = atts.length ? "flex" : "none";
@@ -298,11 +306,14 @@
       c.model.innerHTML = state.engine
         ? '<span class="apirun-live" title="现在正由 API 模型干活，结束后自动回到本地模型">⚡' + escapeHtml((state.engine.label || "API") + " · " + (state.engine.phase || "工作") + "中") + "</span>"
         : '<span class="mtag">模型</span><span>' + escapeHtml(short || "模型") + '</span>' + autoTag + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>';
-      const folderChip = state.projectName ? '<span class="ctx-chip"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 6.5C3 5.7 3.7 5 4.5 5h4l2 2h9c.8 0 1.5.7 1.5 1.5v9c0 .8-.7 1.5-1.5 1.5h-15C3.7 19 3 18.3 3 17.5v-11z"/></svg>' + escapeHtml(state.projectName) + "</span>" : "";
+      // 项目文件夹芯片：可点击 → 换文件夹 / 新建项目（title 显示完整路径）。没打开项目时显示「选择文件夹」。
+      const folderLabel = state.projectName || "选择项目文件夹";
+      const folderChip = '<button class="ctx-chip cwd-chip" title="' + escapeHtml(state.cwd || "点击选择项目文件夹") + '"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 6.5C3 5.7 3.7 5 4.5 5h4l2 2h9c.8 0 1.5.7 1.5 1.5v9c0 .8-.7 1.5-1.5 1.5h-15C3.7 19 3 18.3 3 17.5v-11z"/></svg>' + escapeHtml(folderLabel) + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:11px;height:11px"><path d="M6 9l6 6 6-6"/></svg></button>';
       const planChip = state.planOnce ? '<span class="ctx-chip plan-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 11l3 3 8-8M4 7h6M4 12h4M4 17h8"/></svg>计划模式<button class="chip-x" title="取消">✕</button></span>' : "";
       const chips = planChip + folderChip;
       c.ctxRow.style.display = chips ? "flex" : "none"; c.ctxRow.innerHTML = chips;
       const x = el(".plan-chip .chip-x", c.ctxRow); if (x) x.addEventListener("click", () => { state.planOnce = false; paintComposerMeta(); });
+      const cc = el(".cwd-chip", c.ctxRow); if (cc) cc.addEventListener("click", (e) => openCwdMenu(e.currentTarget));
     }
     // 输入框下方提示：随连接真实变化（本地=数据不出机；API=会发到远端）
     const local = !state.baseUrl || /127\.0\.0\.1|localhost|0\.0\.0\.0/.test(state.baseUrl);
@@ -323,7 +334,7 @@
     menu.style.top = Math.max(12, top) + "px"; menu.style.left = Math.max(12, left) + "px";
   }
   const closeMenu = () => menu.classList.remove("show");
-  document.addEventListener("click", (e) => { if (!menu.contains(e.target) && !e.target.closest(".perm,.c-model,.selectbox")) closeMenu(); });
+  document.addEventListener("click", (e) => { if (!menu.contains(e.target) && !e.target.closest(".perm,.c-model,.selectbox,.cwd-chip")) closeMenu(); });
   function openPermMenu(anchor) {
     const html = Object.entries(PERM).map(([k, v]) =>
       '<div class="menu-item ' + (state.permMode === k ? "sel" : "") + '" data-perm="' + k + '"><span class="mi-check">✓</span><div class="mi-main"><div class="mi-t">' +
@@ -333,14 +344,51 @@
       state.permMode = it.dataset.perm; api.setSettings({ permMode: state.permMode }); paintComposerMeta(); closeMenu();
     }));
   }
-  function openModelMenu(anchor) {
-    const list = state.models.length ? state.models : [state.model];
-    const html = list.map((m) => '<div class="menu-item ' + (m === state.model ? "sel" : "") + '" data-model="' + escapeHtml(m) + '"><span class="mi-check">✓</span><div class="mi-main"><div class="mi-t">' + escapeHtml(m.replace(/^.*\//, "")) + '</div></div></div>').join("") || '<div class="mi-d" style="padding:8px 10px">仅一个模型可用</div>';
+  async function openModelMenu(anchor) {
+    // 列出「设置→连接」里加的所有连接（每个=一个可直接切换的模型）+ 当前连接下可选的其他模型。
+    let profs = [];
+    try { const r = await api.listConnProfiles(); profs = (r && r.profiles) || []; } catch (e) { console.warn("agent-ui", e); }
+    const isActive = (p) => p.baseUrl === state.baseUrl && (!p.model || p.model === state.model);
+    let html = "";
+    if (profs.length) {
+      html += '<div class="ac-hd">连接 / 模型（设置→连接 添加）</div>';
+      html += profs.map((p) => '<div class="menu-item ' + (isActive(p) ? "sel" : "") + '" data-prof="' + p.id + '"><span class="mi-check">✓</span><div class="mi-main"><div class="mi-t">' + escapeHtml(p.name) + '</div><div class="mi-d">' + escapeHtml((p.model || "未指定模型").replace(/^.*\//, "")) + (isLocalUrl(p.baseUrl) ? " · 本地" : (p.hasKey ? " · 🔑" : "")) + '</div></div></div>').join("");
+    }
+    const models = (state.models || []).filter(Boolean);
+    if (models.length > 1) {
+      html += '<div class="ac-hd">当前连接下的其他模型</div>';
+      html += models.map((m) => '<div class="menu-item ' + (m === state.model ? "sel" : "") + '" data-model="' + escapeHtml(m) + '"><span class="mi-check">✓</span><div class="mi-main"><div class="mi-t">' + escapeHtml(m.replace(/^.*\//, "")) + '</div></div></div>').join("");
+    }
+    if (!html) html = '<div class="mi-d" style="padding:8px 10px">还没有可选模型 —— 去「设置→连接」添加</div>';
     openMenu(anchor, html, true);
+    // 点连接档案 → 切换整套连接（地址+模型+密钥），并记成本项目专属模型
+    menu.querySelectorAll("[data-prof]").forEach((it) => it.addEventListener("click", async () => {
+      closeMenu(); const id = it.dataset.prof, name = (el(".mi-t", it) || {}).textContent || "";
+      const r = await api.switchConnProfile(id);
+      if (r && r.ok !== false) {
+        state.model = r.model || state.model; state.baseUrl = r.baseUrl || state.baseUrl;
+        try { const mm = await api.listModels(); state.models = mm.models || []; if (mm.current) state.model = mm.current; } catch (e) { console.warn("agent-ui", e); }
+        paintComposerMeta(); const am = document.getElementById("acctModel"); if (am) am.textContent = state.model;
+        addNotice("已切到「" + name + "」" + (r.connected ? "" : "（⚠ 连接没测通，检查密钥/地址）"), !r.connected);
+      } else addNotice("切换失败", true);
+    }));
+    // 点当前连接下的模型 → 只换模型
     menu.querySelectorAll("[data-model]").forEach((it) => it.addEventListener("click", async () => {
       closeMenu(); const m = it.dataset.model; if (m === state.model) return;
       const r = await api.setModel(m); if (r) { state.model = r.model; paintComposerMeta(); const am = document.getElementById("acctModel"); if (am) am.textContent = state.model; }
     }));
+  }
+  // 点输入框下方的项目芯片：换文件夹 / 新建项目 / 切到最近项目。
+  function openCwdMenu(anchor) {
+    const recents = (state.projects || []).filter((p) => p.path !== state.cwd).slice(0, 6);
+    let html = '<div class="ac-hd">项目文件夹</div>' +
+      '<div class="menu-item add-it" data-cwd="switch"><span class="mi-ic">📁</span><div class="mi-main"><div class="mi-t">打开已有文件夹</div><div class="mi-d">选一个文件夹作当前项目（可在对话框里「新建文件夹」）</div></div></div>' +
+      '<div class="menu-item add-it" data-cwd="new"><span class="mi-ic">🚀</span><div class="mi-main"><div class="mi-t">新建项目</div><div class="mi-d">建一个新项目（可全自动开发 / 二次开发）</div></div></div>';
+    if (recents.length) html += '<div class="ac-hd">最近项目</div>' + recents.map((p) => '<div class="menu-item" data-recent="' + escapeHtml(p.path) + '"><span class="mi-ic">📂</span><div class="mi-main"><div class="mi-t">' + escapeHtml(p.name || p.path.split("/").pop()) + '</div></div></div>').join("");
+    openMenu(anchor, html, true);
+    const sw = el('[data-cwd="switch"]', menu); if (sw) sw.addEventListener("click", async () => { closeMenu(); const r = await api.selectFolder(); if (r) onProjectSwitched(r); });
+    const nw = el('[data-cwd="new"]', menu); if (nw) nw.addEventListener("click", () => { closeMenu(); openAutodevWizard(); });
+    menu.querySelectorAll("[data-recent]").forEach((it) => it.addEventListener("click", async () => { closeMenu(); const r = await api.openProject(it.dataset.recent); if (r) onProjectSwitched(r); }));
   }
 
   /* ── 输入框自动补全：/ 技能 与 @ 文件（仿 Claude Code / Codex）── */
@@ -455,7 +503,11 @@
     ic.goal = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/></svg>';
     ic.compact = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 9l4-4M4 9h4M4 9V5M20 15l-4 4M20 15h-4M20 15v4M15 4l-3 3M9 20l3-3"/></svg>';
     ic.review = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9 11l3 3 8-8"/><path d="M20 12v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h9"/></svg>';
+    ic.media = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>';
+    ic.autodev = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 2c2.5 2.5 4 5.5 4 9a4 4 0 0 1-8 0c0-3.5 1.5-6.5 4-9z"/><path d="M9 19h6M10 22h4"/></svg>';
     const items = [
+      ["autodev", ic.autodev, "全自动开发（继续 / 开始）", "接上本项目没跑完的自动开发；没有进度就开一个新的"],
+      ["media", ic.media, "附加图片 / 视频", "让模型直接看图、或读整段视频（需模型支持，如 MiMo）"],
       ["mention", ic.file, "引用文件 / 文件夹", "把内容直接带进对话"],
       ["folder", ic.folder, "切换项目文件夹", "选择 Agent 的工作目录"],
       ["goal", ic.goal, "目标", "设置 Agent 将持续努力实现的目标"],
@@ -467,6 +519,23 @@
     const html = '<div class="ac-hd">添加</div>' + items.map(([act, icon, t, d]) =>
       '<div class="menu-item add-it" data-act="' + act + '"><span class="mi-ic">' + icon + '</span><div class="mi-main"><div class="mi-t">' + t + '</div><div class="mi-d">' + d + "</div></div></div>").join("");
     openMenu(anchor, html, true);
+    el('[data-act="media"]', menu).addEventListener("click", () => {
+      closeMenu();
+      const fi = document.createElement("input");
+      fi.type = "file"; fi.accept = "image/*,video/*"; fi.multiple = true; fi.style.display = "none";
+      fi.addEventListener("change", () => {
+        for (const f of fi.files || []) {
+          const isVid = /^video\//.test(f.type);
+          if (f.size > (isVid ? 36 : 8) * 1024 * 1024) { addNotice((f.name || "文件") + " 过大（图片≤8MB / 视频≤36MB）——" + (isVid ? "视频请先压缩或截取片段" : "请压缩后再试"), true); continue; }
+          const fr = new FileReader();
+          fr.onload = () => { const m = String(fr.result).match(/^data:([^;]+);base64,(.*)$/); if (m) addImageAttachment(m[1], m[2], f.name || (isVid ? "视频" : "图片")); };
+          fr.readAsDataURL(f);
+        }
+        fi.remove();
+      });
+      document.body.appendChild(fi); fi.click();
+    });
+    el('[data-act="autodev"]', menu).addEventListener("click", () => { closeMenu(); adResumeOrStart(); });
     el('[data-act="mention"]', menu).addEventListener("click", () => { closeMenu(); insertAtCursor(inst, "@"); });
     el('[data-act="folder"]', menu).addEventListener("click", () => { closeMenu(); api.selectFolder().then(onProjectSwitched); });
     el('[data-act="skill"]', menu).addEventListener("click", () => { closeMenu(); insertAtCursor(inst, "/"); });
@@ -590,13 +659,12 @@
     adBar();
     if (ad.stage === 3) adRefreshCurItem(); // 阶段3：把横幅刷成真实的「当前计划项 · 剩 N 项」
     const dir = ad.dir || state.cwd; // 全自动开发始终跑在它自己的项目，哪怕用户切去看别的项目
-    // 分工：只有「逐项实现」（阶段3，批量干活）用本地模型；需求拆解/架构骨架/拆计划/验收（想清楚）全交给强模型。
-    const engine = ad.stage === 3 ? undefined : "strong";
-    if (!ad.convId || ad.convId === state.activeConv) { doSend._dir = dir; doSend._engine = engine; try { doSend(adPrompt(ad)); } finally { doSend._dir = null; doSend._engine = null; } }
+    // 自动开发绑定到「第一次运行时那个对话」（run_started 里绑 ad.convId），之后所有阶段一直复用同一个对话，
+    // 不再每步新建对话；切走了就在那个对话里后台续跑（事件按 convId 过滤，绝不串进你当前看的对话）。
+    if (!ad.convId || ad.convId === state.activeConv) { doSend._dir = dir; try { doSend(adPrompt(ad)); } finally { doSend._dir = null; } }
     else {
-      // 用户切去看别的对话/项目了：本阶段直接在后台在它自己的项目里续跑，不打扰当前视图、不串项目。
       state.runningConvs.add(ad.convId); renderConvs();
-      api.run(adPrompt(ad), "chat", "full", ad.convId, undefined, dir, engine);
+      api.run(adPrompt(ad), "chat", "full", ad.convId, undefined, dir);
     }
   }
   async function adAdvance(reason) {
@@ -642,10 +710,12 @@
       hang(3, { existing, curItem: adItemName(planC), leftN: left, doneN: done }, "检测到「" + state.projectName + "」有未完成的自动开发计划（已完成 " + done + " 项，剩 " + left + " 项，下一项：" + (adItemName(planC) || "?") + "）。点上方横幅的「继续」即可接着自动跑完。");
       return;
     }
-    // ② 需求书/骨架已有、但还没拆出开发计划 → 从阶段3（拆计划）恢复。
+    // ② 需求书已有：骨架搭了没？有 package.json/骨架 → 阶段2 拆计划；没搭 → 回阶段1 定方案搭骨架（别跳过骨架）。
     const newReq = await readDoc("docs/新增需求.md");
     if (newReq || await readDoc("docs/需求书.md")) {
-      hang(2, { existing: !!newReq }, "检测到「" + state.projectName + "」的自动开发已写好需求、搭好骨架，还差「拆计划 → 逐项实现」。点上方横幅的「继续」接着跑。");
+      const hasSkeleton = !!(await readDoc("package.json")) || !!(await readDoc("index.html")) || !!(await readDoc("README.md"));
+      if (hasSkeleton) hang(2, { existing: !!newReq }, "检测到「" + state.projectName + "」已写好需求、搭好骨架，还差「拆计划 → 逐项实现」。点上方横幅的「继续」接着跑。");
+      else hang(1, { existing: !!newReq }, "检测到「" + state.projectName + "」已写好需求书，还没搭项目骨架。点上方横幅的「继续」从「定方案搭骨架」接着跑。");
       return;
     }
     // ③ 更早期（需求书都还没写好）：靠 localStorage 存档恢复。
@@ -655,6 +725,35 @@
       state.autodev = Object.assign(saved, { paused: true, convId: null, retry: 0 }); // convId 置空 → 点「继续」是前台跑、看得见输出
       adBar(); addNotice("检测到「" + state.projectName + "」有未完成的全自动开发（阶段 " + (saved.stage + 1) + "/5 " + adStageLabel(saved) + "），已暂停待命。点上方横幅的「继续」接着跑。", true);
     }
+  }
+  // 「+」菜单入口：随时随地把本项目接入全自动开发。先向后端核实真有没有在跑（清掉界面残留的假"运行中"），
+  // 真在跑就打开它的对话看进度；没在跑就以「项目文件」为准判断，有未完成就接着跑、没有（完工）就开向导。
+  async function adResumeOrStart() {
+    if (!state.projectName || !state.cwd) { openAutodevWizard(); return; } // 还没打开项目 → 让向导引导（新建）
+    goChat();
+    // 后端权威：到底有没有真在跑的任务。界面里残留的"运行中"标记（幽灵）会把用户堵死，这里据实清掉。
+    let activeConvIds = [];
+    try { const st = await api.runsActive(); activeConvIds = (st && st.convIds) || []; } catch (e) { console.warn("agent-ui", e); }
+    for (const id of [...state.runningConvs]) { if (!activeConvIds.includes(id)) state.runningConvs.delete(id); } // 删掉后端已不在跑的假标记
+    const adConv = state.autodev && state.autodev.convId;
+    if (adConv && activeConvIds.includes(adConv)) {
+      // 真在跑 → 打开它那个对话，让用户看见进度（而不是干说一句）
+      if (adConv !== state.activeConv) { try { await openConv(adConv); } catch (e) { console.warn("agent-ui", e); } }
+      addNotice("这个项目的全自动开发正在跑，已切到它的对话，往下看进度。"); return;
+    }
+    // 没在真跑 → 清掉残留状态，回到干净可启动
+    state.autodev = null; setPhase(null); hideThinking(); adBar(); syncSend();
+    await adDetectResumable();
+    if (state.autodev) {
+      state.autodev.paused = false; state.autodev.retry = 0;
+      state.autodev.prevPerm = state.autodev.prevPerm || state.permMode;
+      state.permMode = "full"; api.setSettings({ permMode: "full" }); paintComposerMeta();
+      adSave(); adKick(); addNotice("▶️ 已接上「" + state.projectName + "」的自动开发，继续往下跑。");
+      return;
+    }
+    // 没有未完成进度（很可能已完工）→ 开向导，引导「二次开发」在现有代码上加新功能。
+    addNotice("「" + state.projectName + "」没有未完成的自动开发进度（可能已完工）。要在现有代码上加新功能，请在弹窗里选「二次开发」。", true);
+    openAutodevWizard();
   }
   async function openAutodevWizard() {
     const metas = (await api.autodevMeta()) || [];
@@ -851,16 +950,17 @@
     thread.insertBefore(hero, thread.firstChild); thread.insertBefore(hc, hero.nextSibling); thread.insertBefore(hs, hc.nextSibling);
     mountHome(); bindHomeSugs(); updateHero();
   }
-  function goHome() { main.classList.add("home"); state.curMd = null; ensureHomeSkeleton(); clearThread(); $("dockComposer").innerHTML = ""; composers.splice(0, composers.length, homeInst); homeInst.ta.value = ""; homeInst.ta.style.height = "auto"; state.queue = []; state.qPaused = false; state.hiddenUserTurns = 0; renderQueue(); syncSend(); renderTopbar(); }
+  function goHome() { main.classList.add("home"); state.curMd = null; ensureHomeSkeleton(); clearThread(); $("dockComposer").innerHTML = ""; composers.splice(0, composers.length, homeInst); homeInst.ta.value = state.drafts[draftKey()] || ""; homeInst.ta.style.height = "auto"; if (homeInst.ta.value) setTimeout(() => { homeInst.ta.style.height = "auto"; homeInst.ta.style.height = Math.min(homeInst.ta.scrollHeight, 220) + "px"; }, 0); state.queue = []; state.qPaused = false; state.hiddenUserTurns = 0; renderQueue(); syncSend(); renderTopbar(); }
   function clearThread() { [...thread.children].forEach((c) => { if (!c.classList.contains("hero") && c.id !== "homeComposer" && c.id !== "homeSugs") c.remove(); }); }
 
-  function buildUserTurn(text, atts) {
+  function buildUserTurn(text, atts, ts) {
     const t = document.createElement("div"); t.className = "turn user"; t.dataset.text = text || "";
     if (text) { const b = document.createElement("div"); b.className = "u-bubble"; b.textContent = text; t.appendChild(b); }
+    if (ts) { const tm = document.createElement("div"); tm.className = "u-time"; tm.textContent = fmtClock(ts); t.appendChild(tm); }
     if (atts && atts.length) {
       const row = document.createElement("div"); row.className = "u-atts";
       row.innerHTML = atts.map((a) => a.image
-        ? '<span class="u-att">🖼️ ' + escapeHtml(a.kind) + " · " + a.kb + " KB</span>"
+        ? '<span class="u-att">' + (a.video ? "🎬 " : "🖼️ ") + escapeHtml(a.kind) + " · " + a.kb + " KB</span>"
         : '<span class="u-att"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M13 2v6h6M6 2h8l6 6v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z"/></svg>' + escapeHtml(a.kind) + " · " + a.lines + " 行</span>").join("");
       t.appendChild(row);
     }
@@ -871,7 +971,7 @@
     }
     return t;
   }
-  function addUser(text, atts) { goChat(); thread.appendChild(buildUserTurn(text, atts)); scrollDown(true); }
+  function addUser(text, atts) { goChat(); thread.appendChild(buildUserTurn(text, atts, Date.now())); scrollDown(true); }
   function buildBotTurn(text) {
     const t = document.createElement("div"); t.className = "turn bot";
     const md = document.createElement("div"); md.className = "md"; md.dataset.raw = text || "";
@@ -882,7 +982,7 @@
     md.querySelectorAll("a").forEach((a) => { a.target = "_blank"; a.rel = "noreferrer"; });
     return t;
   }
-  function ensureBot() { if (state.curMd) return state.curMd; const t = document.createElement("div"); t.className = "turn bot"; const md = document.createElement("div"); md.className = "md"; md.dataset.raw = ""; const act = document.createElement("div"); act.className = "t-act"; act.innerHTML = '<button class="t-copy" title="复制"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 0 1 1-1h10"/></svg></button><button class="t-regen" title="重新生成"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 11a8 8 0 1 0-.6 4M20 5v6h-6"/></svg></button>'; t.appendChild(md); t.appendChild(act); thread.appendChild(t); state.curMd = md; return md; }
+  function ensureBot() { if (state.curMd) return state.curMd; const t = document.createElement("div"); t.className = "turn bot"; const md = document.createElement("div"); md.className = "md"; md.dataset.raw = ""; const act = document.createElement("div"); act.className = "t-act"; act.innerHTML = '<button class="t-copy" title="复制"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 0 1 1-1h10"/></svg></button><button class="t-regen" title="重新生成"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 11a8 8 0 1 0-.6 4M20 5v6h-6"/></svg></button>'; t.appendChild(md); t.appendChild(act); const meta = document.createElement("div"); meta.className = "run-meta"; meta.textContent = "✳ " + fmtClock(Date.now()); t.appendChild(meta); thread.appendChild(t); state.curMd = md; return md; }
   // 模型输出的 <think>…</think> 推理段折叠为可展开的"思考过程"块（对标 Claude Code 思考展示）。
   function renderWithThink(raw) {
     const t = String(raw);
@@ -912,6 +1012,21 @@
   function setBot(t) { const md = ensureBot(); md.dataset.raw = t; paint(md); }
   function botStatic(t) { state.curMd = null; thread.appendChild(buildBotTurn(t)); }
   function addNotice(t, err) { const n = document.createElement("div"); n.className = "notice" + (err ? " err" : ""); n.textContent = t; thread.appendChild(n); scrollDown(); }
+  // 每轮回复完成后的页脚：时间点 · 耗时 · 本轮 tokens（对标参考图「9m 53s · 2.9k令牌」）。
+  const fmtDur = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); if (s < 60) return s + "s"; return Math.floor(s / 60) + "m " + (s % 60) + "s"; };
+  const fmtTok = (n) => { n = n || 0; return n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n); };
+  function addRunFooter(ctx) {
+    // 完成时把 bot 气泡已有的时间页脚补上「耗时 · 本轮令牌」；气泡是 ensureBot 建的一定有 .run-meta，找不到就取最后一条 bot。
+    let turn = state.curMd && state.curMd.closest ? state.curMd.closest(".turn.bot") : null;
+    if (!turn) { const bots = thread.querySelectorAll(".turn.bot"); turn = bots.length ? bots[bots.length - 1] : null; }
+    const now = Date.now();
+    const parts = [fmtClock(now)];
+    if (state.runStartTs) parts.push(fmtDur(now - state.runStartTs));
+    const tk = ctx && ctx.runTokens; if (tk) parts.push(fmtTok(tk) + "令牌");
+    const txt = "✳ " + parts.join(" · ");
+    if (turn) { let f = turn.querySelector(".run-meta"); if (!f) { f = document.createElement("div"); f.className = "run-meta"; turn.appendChild(f); } f.textContent = txt; }
+    else { const f = document.createElement("div"); f.className = "run-meta"; f.textContent = txt; thread.appendChild(f); }
+  }
   function addContinueNotice(loops) {
     const n = document.createElement("div"); n.className = "notice continue-notice";
     n.innerHTML = '<span>任务较长，已思考 ' + loops + ' 轮还没结束。</span><button class="continue-btn">继续</button>';
@@ -1000,6 +1115,25 @@
     if (ok && out && isDiff) wpAddChange(row.dataset.arg || toolLabel(name), out); // 同步进工作面板「代码」标签
     scrollDown();
   }
+  // 重载对话时从历史重建「已完成的工具行」（写文件/命令等），让关掉重开也能看到完整记录，而不只剩文字。
+  function buildToolRowStatic(it) {
+    const d = document.createElement("div"); d.className = "tool"; d.dataset.name = it.tool || ""; d.dataset.done = "1"; d.dataset.arg = argSummary(it.args) || "";
+    const out = (it.result || "").trim();
+    const isDiff = out && looksLikeDiff(out);
+    let sumHtml = "";
+    if (out) { if (isDiff) { const { a, d: dd } = diffStats(out); sumHtml = '<span class="sum"><span class="adds">+' + a + '</span> <span class="dels">−' + dd + "</span></span>"; } else { const n = out.split("\n").length; sumHtml = n > 1 ? '<span class="sum">' + n + " 行</span>" : ""; } }
+    const stHtml = '<span class="st ' + (it.ok === false ? "err" : "ok") + '">' + (it.ok === false ? "✕" : "✓") + "</span>";
+    d.innerHTML = '<div class="tool-h"><span class="ti">' + toolIcon(it.tool) + '</span><span class="tn">' + escapeHtml(toolLabel(it.tool || "")) + '</span><span class="ta">' + escapeHtml(argSummary(it.args) || "").slice(0, 200) + "</span>" + sumHtml + stHtml + '<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg></div>';
+    el(".tool-h", d).addEventListener("click", () => d.classList.toggle("open"));
+    if (out) {
+      const b = document.createElement("div"); b.className = "tool-b";
+      if (isDiff) { b.style.padding = "0"; b.style.background = "transparent"; b.style.border = "0"; b.style.whiteSpace = "normal"; b.innerHTML = renderDiff(out, d.dataset.arg); }
+      else b.innerHTML = colorizeDiff(out);
+      d.appendChild(b);
+      if (isDiff || EDIT_TOOLS.has(it.tool)) d.classList.add("open");
+    }
+    return d;
+  }
 
   function showThinking(t) { hideThinking(); state.thinkingEl = document.createElement("div"); state.thinkingEl.className = "thinking"; state.thinkingEl.textContent = t || "思考中…"; thread.appendChild(state.thinkingEl); scrollDown(); }
   function hideThinking() { if (state.thinkingEl) { state.thinkingEl.remove(); state.thinkingEl = null; } }
@@ -1057,14 +1191,15 @@
       const blocks = textAtts.map((a) => "## " + a.kind + "\n```\n" + a.content + "\n```").join("\n\n");
       sent = (text ? text + "\n\n" : "") + "# 附带的内容\n" + blocks;
     }
-    if (!sent.trim() && imgAtts.length) sent = "请分析附带的图片。";
+    if (!sent.trim() && imgAtts.length) sent = imgAtts.some((a) => a.video) ? "请分析附带的视频。" : "请分析附带的图片。";
     if (!attsOverride) { state.attachments = []; renderAttachments(); }
     for (const c of composers) { c.ta.value = ""; c.ta.style.height = "auto"; }
+    delete state.drafts[draftKey()]; // 已发送 → 清掉本视图草稿
     const mode = state.planOnce ? "plan" : "chat";
     state.planOnce = false; paintComposerMeta();
     if (state.activeConv) state.runningConvs.add(state.activeConv); // 乐观标记，run_started 会校准
     state.startingConv = true; // 标记：这是用户主动发起的前台运行，只有它能在 run_started 时认领当前视图（后台/别项目的运行不抢）
-    state.sawDelta = false; state.curMd = null; syncSend();
+    state.sawDelta = false; state.curMd = null; state.runStartTs = Date.now(); syncSend();
     showThinking(mode === "plan" ? "规划中…" : "思考中…");
     api.run(sent, mode, state.permMode, state.activeConv || undefined, imgAtts.length ? imgAtts.map((a) => ({ mimeType: a.mime, data: a.data })) : undefined, doSend._dir || state.cwd, doSend._engine || undefined);
   }
@@ -1176,13 +1311,13 @@
     // 全自动开发：本阶段跑完 → 推进流水线（优先于消息队列；切到别的对话也照常推进）。
     if (state.autodev && doneConv && state.autodev.convId === doneConv) {
       const r = state.adReason; state.adReason = null;
-      if (state.activeConv === doneConv) { hideThinking(); updateCtxUse(ctx); }
+      if (state.activeConv === doneConv) { hideThinking(); updateCtxUse(ctx); addRunFooter(ctx); }
       adAdvance(r || "final");
       return;
     }
     // 后台对话跑完：不打扰当前视图，只更新侧栏/按钮状态。
     if (doneConv && state.activeConv && doneConv !== state.activeConv) return;
-    hideThinking(); updateCtxUse(ctx);
+    hideThinking(); updateCtxUse(ctx); addRunFooter(ctx);
     // 运行期间切走又切回来过 → 视图不完整，重新加载该对话的完整历史。
     if (doneConv && state.activeConv === doneConv && state.viewDirty) { state.viewDirty = false; openConv(doneConv); return; }
     state.viewDirty = false;
@@ -1355,6 +1490,7 @@
   async function onProjectSwitched(r) {
     if (!r) return;
     state.cwd = r.cwd; state.projects = r.projects || state.projects;
+    if (r.model) state.model = r.model; // 切项目要更新显示的模型（否则界面还显示上个项目的模型，看着像"串"）
     // 项目名优先用「存储的显示名」（和侧栏一致），没有再退回文件夹名——否则重命名过的项目会出现「侧栏名≠顶部名」。
     const knownProj = (state.projects || []).find((p) => p.path === r.cwd);
     state.projectName = (knownProj && knownProj.name) || r.cwd.split("/").pop() || r.cwd;
@@ -1374,6 +1510,7 @@
     const convTitle = conv ? conv.title : (inChat ? "新对话" : "");
     let html = "";
     if (inChat && convTitle) html += '<span class="tb-title" title="' + escapeHtml(convTitle) + '">' + escapeHtml(convTitle) + '</span><span class="tb-sep"></span>';
+    if (inChat && conv && conv.updatedAt) html += '<span class="tb-time" title="最近更新">' + escapeHtml(fmtDay(new Date(conv.updatedAt).getTime())) + '</span>';
     html += '<span class="tb-chip proj">' + FOLDER_SVG + "<span>" + escapeHtml(state.projectName || "未选择项目") + "</span></span>";
     if (state.goal) html += '<button class="tb-chip goal" title="' + escapeHtml(state.goal) + '">' + TARGET_SVG + "<span>目标</span></button>";
     box.innerHTML = html;
@@ -1449,6 +1586,17 @@
     }));
   }
   const relTime = (iso) => { if (!iso) return ""; const d = (Date.now() - new Date(iso).getTime()) / 1000; if (d < 3600) return Math.max(1, Math.floor(d / 60)) + " 分钟"; if (d < 86400) return Math.floor(d / 3600) + " 小时"; if (d < 86400 * 7) return Math.floor(d / 86400) + " 天"; return Math.floor(d / 604800) + " 周"; };
+  // 时间显示：fmtClock=时:分（消息发送时间）；fmtDay=日期头（含今天/昨天）。
+  const fmtClock = (ms) => { try { return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); } catch { return ""; } };
+  const fmtDay = (ms) => { try {
+    const d = new Date(ms), now = new Date();
+    const day0 = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const diff = Math.round((day0(now) - day0(d)) / 86400000);
+    const wd = "日一二三四五六"[d.getDay()];
+    const base = (d.getFullYear() === now.getFullYear() ? "" : d.getFullYear() + "年") + (d.getMonth() + 1) + "月" + d.getDate() + "日 周" + wd;
+    return diff === 0 ? "今天 · " + base : diff === 1 ? "昨天 · " + base : base;
+  } catch { return ""; } };
+  function dateDivider(ms) { const d = document.createElement("div"); d.className = "date-div"; d.innerHTML = '<span>' + escapeHtml(fmtDay(ms) || "") + '</span>'; return d; }
   async function refreshConvs() { try { state.convs = (await api.listSessions()) || []; } catch (e) { console.warn("agent-ui", e); } renderConvs(); }
   // 单条会话（带悬停 ⋯ 菜单 / 内联重命名）；snippetHtml 用于搜索结果。
   function convItemEl(m, snippetHtml) {
@@ -1505,9 +1653,25 @@
     if (state.queue.length && id !== state.activeConv) { state.queue = []; state.qPaused = false; renderQueue(); } // 排队消息属于原对话，切走即作废
     const r = await api.resumeSession(id); if (!r) return;
     state.activeConv = r.id; main.classList.remove("home"); mountDock(); clearThread();
+    // 对话顶部日期头：所有对话都能看到「这段对话是哪天的」（历史没存每条时间，用会话更新时间）。
+    { const meta = (state.convs || []).find((c) => c.id === id); const dts = (meta && meta.updatedAt) || r.updatedAt; if (dts) thread.appendChild(dateDivider(new Date(dts).getTime())); }
     // 长对话窗口化：只渲染最近 150 条，更早的点「加载更早」按块补载（滚动位置保持不动）。
+    // 完整重建：文字气泡 + 工具行（写文件/命令，带结果）——关掉重开也能看到全部记录，不只剩文字。
     const items = [];
-    for (const c of r.history || []) { const text = (c.parts || []).map((p) => (typeof p.text === "string" ? p.text : "")).join("").trim(); if (!text) continue; if (c.role === "user") items.push({ u: true, text }); else if (c.role === "model") items.push({ u: false, text }); }
+    const toolById = {};
+    for (const c of r.history || []) {
+      for (const p of c.parts || []) {
+        if (typeof p.text === "string" && p.text.trim()) items.push({ u: c.role === "user", text: p.text.trim() });
+        else if (p.functionCall) { const it = { tool: p.functionCall.name, args: p.functionCall.args }; items.push(it); if (p.functionCall.id) toolById[p.functionCall.id] = it; }
+        else if (p.functionResponse) {
+          const fr = p.functionResponse, resp = fr.response || {};
+          const out = typeof resp.output === "string" ? resp.output : (typeof resp.error === "string" ? resp.error : "");
+          const ok = !(typeof resp.error === "string");
+          const it = fr.id && toolById[fr.id]; if (it) { it.result = out; it.ok = ok; }
+        }
+      }
+    }
+    const elFor = (it) => it.tool ? buildToolRowStatic(it) : (it.u ? buildUserTurn(it.text) : buildBotTurn(it.text));
     const CHUNK = 150;
     let start = Math.max(0, items.length - CHUNK);
     state.hiddenUserTurns = items.slice(0, start).filter((x) => x.u).length;
@@ -1519,7 +1683,7 @@
         const prevStart = start;
         start = Math.max(0, start - CHUNK);
         const frag = document.createDocumentFragment();
-        for (const it of items.slice(start, prevStart)) frag.appendChild(it.u ? buildUserTurn(it.text) : buildBotTurn(it.text));
+        for (const it of items.slice(start, prevStart)) frag.appendChild(elFor(it));
         const sc = $("scroll"); const prevH = sc.scrollHeight;
         thread.insertBefore(frag, btn.nextSibling);
         sc.scrollTop += sc.scrollHeight - prevH; // 视口锚定：加载不跳动
@@ -1527,7 +1691,7 @@
         if (start === 0) btn.remove(); else btn.textContent = "加载更早的 " + start + " 条消息";
       });
     }
-    for (const it of items.slice(start)) thread.appendChild(it.u ? buildUserTurn(it.text) : buildBotTurn(it.text));
+    for (const it of items.slice(start)) thread.appendChild(elFor(it));
     // 切回正在后台跑的对话：标记视图不完整（进行中的细节看不到），跑完自动重载补全。
     state.viewDirty = isConvRunning(id);
     if (state.viewDirty) showThinking("任务在后台进行中…完成后自动刷新");
@@ -2281,10 +2445,11 @@
   const toRel = (p) => { const c = state.cwd; if (c && p.startsWith(c.endsWith("/") ? c : c + "/")) return p.slice(c.length).replace(/^\//, ""); return p; };
   if (api.onFilesDropped) api.onFilesDropped((paths) => {
     (paths || []).forEach(async (p) => {
-      // 图片文件 → 读成 base64 走多模态附件；其余文件保持 @提及引用。
-      if (/\.(png|jpe?g|gif|webp)$/i.test(p) && api.readImageBase64) {
+      // 图片/视频文件 → 读成 base64 走多模态附件（视频=原生整段喂给模型，需模型支持，如 MiMo）；其余文件保持 @提及引用。
+      if (/\.(png|jpe?g|gif|webp|mp4|mov|webm|mkv|avi|m4v)$/i.test(p) && api.readImageBase64) {
         const r = await api.readImageBase64(p);
-        if (r && r.ok) { addImageAttachment(r.mime, r.data, r.name || "图片"); return; }
+        if (r && r.ok) { addImageAttachment(r.mime, r.data, r.name || (r.video ? "视频" : "图片")); return; }
+        if (r && r.error) { addNotice("附件读取失败：" + r.error, true); return; }
       }
       insertMention(toRel(p));
     });

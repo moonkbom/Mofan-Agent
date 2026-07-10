@@ -127,12 +127,29 @@ function migrateApiKey() { // 旧版明文 → 加密（app ready 后调用）
 }
 
 // 把界面里设置的服务地址 / API Key / 模型覆盖到配置上。
-function effectiveConfig(base) {
-  return Object.assign({}, base, {
-    model: store.settings.model || base.model,
-    baseUrl: (store.settings.baseUrl || "").trim() || base.baseUrl,
-    apiKey: storedApiKey() || base.apiKey,
-  });
+// 生效配置：默认用全局设置；传了 cwd 且该项目存过自己的连接（projectConn）→ 用项目自己的（每个项目/对话独立控制模型，互不串）。
+function effectiveConfig(base, cwd) {
+  const pc = cwd && store.projectConn ? store.projectConn[cwd] : null;
+  const model = (pc && pc.model) || store.settings.model || base.model;
+  const baseUrl = (((pc && pc.baseUrl) || store.settings.baseUrl) || "").trim() || base.baseUrl;
+  const apiKey = pc ? (pc.apiKeyEnc ? decKey(pc.apiKeyEnc) : "") : (storedApiKey() || base.apiKey);
+  return Object.assign({}, base, { model, baseUrl, apiKey });
+}
+// 把当前活跃连接快照到「本项目专属连接」——用户在某项目里换了模型，就记成这个项目的。
+function snapshotProjectConn(cwd) {
+  if (!cwd) return;
+  store.projectConn = store.projectConn || {};
+  store.projectConn[cwd] = { baseUrl: store.settings.baseUrl || "", model: store.settings.model || "", apiKeyEnc: store.settings.apiKeyEnc || "" };
+  saveStore();
+}
+// 切到某项目时，把它专属的连接恢复成全局活跃（这样界面模型选择器显示的是这个项目的模型）。
+function applyProjectConn(cwd) {
+  const pc = cwd && store.projectConn ? store.projectConn[cwd] : null;
+  if (!pc) return;
+  store.settings.baseUrl = pc.baseUrl || "";
+  store.settings.model = pc.model || "";
+  if (pc.apiKeyEnc) store.settings.apiKeyEnc = pc.apiKeyEnc; else delete store.settings.apiKeyEnc;
+  store.settings.contextWindow = 0; // 换连接重新检测窗口
 }
 
 // 自动检测模型上下文窗口：读服务 /models 的 max_model_len（OpenAI 兼容服务常见字段），按 服务|模型 缓存。
@@ -638,10 +655,10 @@ async function buildSession(cwd) {
     else disposeSession(sess);
   }
   const c = await loadCore();
-  const config = effectiveConfig(c.config.loadConfig());
+  const config = effectiveConfig(c.config.loadConfig(), cwd); // 按项目取连接：每个项目用自己存的模型，互不串
   const llm = new c.llm.LLM(config);
   const project = await c.project.loadProjectConfig(cwd);
-  const memory = await c.memory.loadMemory(memoryFileFor(cwd));
+  const memory = await c.memory.loadMergedMemory(memoryFileFor(cwd));
   const pc = project ? project.content : undefined;
   const agentDefs = await loadAgentDefs(cwd);
   const ctxWin = await effectiveContextWindow(config); // 手动设置优先，否则自动从服务检测（缓存）
@@ -686,7 +703,11 @@ ipcMain.handle("get-info", async () => {
 });
 
 ipcMain.handle("select-folder", async () => {
-  const r = await dialog.showOpenDialog(win, { properties: ["openDirectory"] });
+  // createDirectory：让原生对话框带上「新建文件夹」按钮，可在当前位置直接建新文件夹再选中。
+  const r = await dialog.showOpenDialog(win, {
+    properties: ["openDirectory", "createDirectory"],
+    buttonLabel: "选为项目文件夹",
+  });
   if (r.canceled || !r.filePaths[0]) return null;
   currentCwd = r.filePaths[0];
   recordProject(currentCwd);
@@ -699,6 +720,7 @@ ipcMain.handle("open-project", async (_e, dir) => {
   if (!dir || !fs.existsSync(dir)) return null;
   currentCwd = dir;
   recordProject(dir);
+  applyProjectConn(dir); // 恢复这个项目专属的模型/连接（界面模型选择器显示的是它自己的）
   store.settings.lastCwd = dir; saveStore();
   sess = await buildSession(dir);
   return { cwd: dir, model: sess.config.model, projects: store.recentProjects };
@@ -821,7 +843,7 @@ ipcMain.handle("set-settings", async (_e, patch) => {
   if (patch && ("computerControl" in patch)) hotSwapTools(computerControlToolDefs(), !!store.settings.computerControl);
   // 记忆范围切换：把对应文件的记忆热载进当前会话（不重建、不丢历史）。
   if (patch && ("perProjectMemory" in patch) && sess && sess.agent) {
-    try { const c = await loadCore(); const m = await c.memory.loadMemory(memoryFileFor(currentCwd)); sess.agent.setMemory(m); } catch (e) { logErr("main", e); }
+    try { const c = await loadCore(); const m = await c.memory.loadMergedMemory(memoryFileFor(currentCwd)); sess.agent.setMemory(m); } catch (e) { logErr("main", e); }
   }
   return store.settings;
 });
@@ -865,6 +887,7 @@ ipcMain.handle("set-connection", async (_e, conn) => {
   if (conn && conn.clearApiKey) setApiKey("");
   else if (conn && "apiKey" in conn && String(conn.apiKey || "").trim()) setApiKey(conn.apiKey); // 留空 = 保持已存密钥不变
   if (conn && "contextWindow" in conn) { const n = parseInt(conn.contextWindow, 10); store.settings.contextWindow = Number.isFinite(n) && n > 0 ? n : 0; }
+  snapshotProjectConn(currentCwd); // 记成本项目专属连接
   saveStore();
   sess = await buildSession(currentCwd);
   // 测试连接
@@ -1388,6 +1411,7 @@ ipcMain.handle("switch-conn-profile", async (_e, id) => {
   if (p.model) store.settings.model = p.model;
   setApiKey(decKey(p.keyEnc));           // 把档案密钥设为当前密钥
   store.settings.contextWindow = 0;      // 换服务后重新自动检测上下文窗口
+  snapshotProjectConn(currentCwd);       // 记成「本项目专属模型」——换项目/别项目跑任务时互不串
   saveStore();
   sess = await buildSession(currentCwd);
   // 测试连接
@@ -1427,7 +1451,7 @@ async function buildEphemeralSession(profileId, cwd) {
   const llm = new c.llm.LLM(config);
   const project = await c.project.loadProjectConfig(cwd);
   const pc = project ? project.content : undefined;
-  const memory = await c.memory.loadMemory(memoryFileFor(cwd));
+  const memory = await c.memory.loadMergedMemory(memoryFileFor(cwd));
   const agentDefs = await loadAgentDefs(cwd);
   const ctxWin = await effectiveContextWindow(config);
   const ctx = c.runtime.buildToolContext(llm, cwd, pc, agentDefs, { contextWindow: ctxWin, contextBudget: store.settings.contextBudget || 300000 });
@@ -1516,8 +1540,16 @@ async function runBlueprint(planner, task, projectCtx) {
   const resp = await planner.llm.generate(contents, [], BLUEPRINT_SYSTEM);
   return (resp.candidates?.[0]?.content?.parts || []).map((p) => (typeof p.text === "string" ? p.text : "")).join("").trim();
 }
-function blueprintPath(cwd) { return path.join(cwd, "docs", ".mofan-blueprint.md"); }
-function readBlueprint(cwd) { try { return fs.readFileSync(blueprintPath(cwd), "utf8"); } catch { return ""; } }
+function blueprintPath(cwd) { return path.join(cwd, "docs", "项目蓝图.md"); } // 可见文件（和需求书/开发计划并列），用户能直接看
+function oldBlueprintPath(cwd) { return path.join(cwd, "docs", ".mofan-blueprint.md"); } // 旧的隐藏文件（兼容读取+迁移）
+function readBlueprint(cwd) {
+  try { return fs.readFileSync(blueprintPath(cwd), "utf8"); } catch (e) { /* 没有新文件，试旧的 */ }
+  try {
+    const old = fs.readFileSync(oldBlueprintPath(cwd), "utf8"); // 旧隐藏文件 → 顺手迁移成可见文件
+    try { fs.mkdirSync(path.dirname(blueprintPath(cwd)), { recursive: true }); fs.writeFileSync(blueprintPath(cwd), old, "utf8"); fs.unlinkSync(oldBlueprintPath(cwd)); } catch (e2) { logErr("plan", e2); }
+    return old;
+  } catch (e) { return ""; }
+}
 function saveBlueprint(cwd, text) { try { fs.mkdirSync(path.dirname(blueprintPath(cwd)), { recursive: true }); fs.writeFileSync(blueprintPath(cwd), text, "utf8"); } catch (e) { logErr("plan", e); } }
 // 取项目现状摘要（目录树前若干行 + 有无 package.json 等），给定方案当上下文。
 function projectSnapshot(cwd) {
@@ -1615,7 +1647,7 @@ ipcMain.handle("create-project-dir", async (_e, name) => {
 
 ipcMain.handle("set-model", async (_e, model) => {
   if (!model) return null;
-  store.settings.model = model; saveStore();
+  store.settings.model = model; snapshotProjectConn(currentCwd); saveStore();
   sess = await buildSession(currentCwd);
   return { model: sess.config.model };
 });
@@ -1665,7 +1697,7 @@ async function runScheduledTask(task) {
     const llm = new c.llm.LLM(config);
     const cwd = task.cwd || currentCwd;
     const project = await c.project.loadProjectConfig(cwd);
-    const memory = await c.memory.loadMemory(memoryFileFor(cwd));
+    const memory = await c.memory.loadMergedMemory(memoryFileFor(cwd));
     const pc = project ? project.content : undefined;
     const ctx = c.runtime.buildToolContext(llm, cwd, pc);
     const registry = new c.registry.ToolRegistry(ctx);
@@ -1722,18 +1754,24 @@ ipcMain.handle("save-scheduled", async (_e, task) => {
 ipcMain.handle("delete-scheduled", async (_e, id) => { store.scheduled = store.scheduled.filter((t) => t.id !== id); saveStore(); return store.scheduled; });
 ipcMain.handle("run-scheduled-now", async (_e, id) => { const t = store.scheduled.find((x) => x.id === id); if (t) runScheduledTask(t); return true; });
 
-// 读图片文件为 base64（拖图片进窗口时用；8MB 上限防内存爆炸）。
+// 读图片/视频文件为 base64（拖入窗口时用）。图片 8MB、视频 36MB 上限（对齐请求体限制，防内存爆炸）。
 ipcMain.handle("read-image-base64", async (_e, p) => {
   try {
     const abs = String(p || "");
-    const mime = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" }[path.extname(abs).toLowerCase()];
-    if (!mime) return { ok: false, error: "不是支持的图片格式" };
+    const ext = path.extname(abs).toLowerCase();
+    const imgMime = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" }[ext];
+    const vidMime = { ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm", ".mkv": "video/x-matroska", ".avi": "video/x-msvideo", ".m4v": "video/mp4" }[ext];
+    const mime = imgMime || vidMime;
+    if (!mime) return { ok: false, error: "不是支持的图片/视频格式" };
     const st = fs.statSync(abs);
-    if (!st.isFile() || st.size > 8 * 1024 * 1024) return { ok: false, error: "文件过大（>8MB）或不是文件" };
-    return { ok: true, mime, data: fs.readFileSync(abs).toString("base64"), name: path.basename(abs) };
+    const cap = vidMime ? 36 * 1024 * 1024 : 8 * 1024 * 1024;
+    if (!st.isFile() || st.size > cap) return { ok: false, error: vidMime ? "视频过大（>36MB）——原生视频请先压缩/截取" : "文件过大（>8MB）或不是文件" };
+    return { ok: true, mime, data: fs.readFileSync(abs).toString("base64"), name: path.basename(abs), video: !!vidMime };
   } catch (e2) { logErr("main", e2); return { ok: false, error: String((e2 && e2.message) || e2) }; }
 });
 
+// 界面核实「到底有没有真在跑的任务」——用后端权威的 runs Map，避免界面残留的假"运行中"标记把用户堵死。
+ipcMain.handle("runs-active", () => ({ active: runs.size > 0, convIds: [...runs.keys()] }));
 ipcMain.on("run", async (e, payload) => {
   const prompt = payload && typeof payload.prompt === "string" ? payload.prompt : "";
   const mode = (payload && payload.mode) || "chat"; // chat | plan
@@ -1816,9 +1854,16 @@ ipcMain.on("run", async (e, payload) => {
     // 展开 @文件/@目录：把 @路径 换成文件内容/目录结构带进对话（和 CLI 一致）。
     try { const r = await c.mentions.expandMentions(runCwd, input); if (r && typeof r.text === "string") input = r.text; } catch (e2) { logErr("main", e2); }
     const trackerBefore = (s.ctx && s.ctx.tracker) ? s.ctx.tracker.size : 0;
-    // 图片附件（多模态）：校验 mime/体积/数量后随用户消息传给模型（需当前模型支持视觉）。
+    // 多模态附件（图片 / 视频）：校验 mime/体积/数量后随用户消息传给模型（需当前模型支持视觉/视频，如 MiMo）。
+    // 图片单张上限 12MB、视频单个上限 48MB（base64 内联；再大用整段视频会撑爆请求体，应先压缩/截取）。
     const runImages = (Array.isArray(payload && payload.images) ? payload.images : [])
-      .filter((i) => i && /^image\//.test(String(i.mimeType || "")) && typeof i.data === "string" && i.data.length > 0 && i.data.length < 12 * 1024 * 1024)
+      .filter((i) => {
+        if (!i || typeof i.data !== "string" || i.data.length === 0) return false;
+        const m = String(i.mimeType || "");
+        if (/^image\//.test(m)) return i.data.length < 12 * 1024 * 1024;
+        if (/^video\//.test(m)) return i.data.length < 48 * 1024 * 1024; // base64 后约 48MB → 原始约 36MB
+        return false;
+      })
       .slice(0, 6)
       .map((i) => ({ mimeType: String(i.mimeType), data: String(i.data) }));
     const emit = (o) => e.sender.send("event", Object.assign({ convId: runConvId }, o));
@@ -1850,9 +1895,15 @@ ipcMain.on("run", async (e, payload) => {
     }
     // 记录本地这轮的结束原因：stuck（卡死循环）/ max_loops（步数耗尽）说明「本地搞不定」，触发 API 接手。
     let finishEv = null;
+    let lastSave = Date.now();
     for await (const ev of runner.run(input, abort.signal, runImages.length ? runImages : undefined)) {
       if (ev && ev.type === "finish") finishEv = ev;
       e.sender.send("event", Object.assign({ convId: runConvId }, ev));
+      // 实时存盘：运行过程中每约 8 秒把历史写盘一次——中途切走/意外退出也不丢记录（不只在开头结尾存）。
+      if (mode !== "plan" && Date.now() - lastSave > 8000) {
+        lastSave = Date.now();
+        try { await c.session.saveSession(runCwd, runConvId, s.agent.exportHistory()); } catch (e2) { logErr("main", e2); }
+      }
     }
 
     // ── 自动模型分工（能者本地干，卡住 API 接）──
@@ -1971,6 +2022,7 @@ ipcMain.on("run", async (e, payload) => {
     let ctx = null;
     try { const a = runSess && runSess.agent; if (a) ctx = { tokens: a.contextTokens, window: a.contextWindow, chars: a.contextChars, budget: a.contextBudget }; } catch (e2) { logErr("main", e2); }
     // 用量统计：把本次运行新增的真实 token 累进按日聚合（llm.totalUsage 为会话累计，取差值防重复计数）。
+    let runTokens = 0;
     try {
       const tot = runSess && runSess.llm && runSess.llm.totalUsage;
       if (tot && tot.totalTokens > 0) {
@@ -1978,6 +2030,7 @@ ipcMain.on("run", async (e, payload) => {
         const dp = Math.max(0, tot.promptTokens - runSess._usageSnap.promptTokens);
         const dc = Math.max(0, tot.completionTokens - runSess._usageSnap.completionTokens);
         runSess._usageSnap = { promptTokens: tot.promptTokens, completionTokens: tot.completionTokens };
+        runTokens = dp + dc; // 本轮真实 token（供界面每轮页脚显示）
         if (dp > 0 || dc > 0) {
           const st = (store.usageStats = store.usageStats || { totalPrompt: 0, totalCompletion: 0, runs: 0, byDay: {} });
           st.totalPrompt += dp; st.totalCompletion += dc; st.runs += 1;
@@ -1990,7 +2043,7 @@ ipcMain.on("run", async (e, payload) => {
         }
       }
     } catch (e3) { logErr("main", e3); }
-    e.sender.send("done", Object.assign({ convId: runConvId }, ctx || {}));
+    e.sender.send("done", Object.assign({ convId: runConvId, runTokens }, ctx || {}));
   }
 });
 // 中断按对话路由：只停用户指定的那个对话的任务。

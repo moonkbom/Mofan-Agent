@@ -255,7 +255,7 @@ export class Agent {
       "你是一个自主的命令行编程 Agent，能够通过工具查看文件、执行命令、修改代码来解决用户的问题。",
       `当前工作目录：${this.options.cwd}`,
       `可用工具：${this.registry.names.join(", ")}。`,
-      "工具使用建议：查找文件用 glob、搜索内容用 grep、读文件用 readFile（带行号）；改动已有文件优先用 editFile 做精确替换，同一文件多处改用 multiEdit、跨多个文件的成套改动用 applyPatch（均原子生效），仅新建文件或整体重写时才用 writeFile；需要最新或外部信息用 webSearch 搜索、webFetch 抓取网页；用户明确表达偏好/习惯时用 remember 记下来；遇到多步骤任务先用 updatePlan 列出待办清单，每完成一步就更新状态；相对独立、只需读取/调研的大子任务，可用 delegate 交给只读子 Agent 处理；查看 git 状态/改动/历史用 gitInfo，本地提交用 gitCommit（不会推送）；长驻进程（如 dev server）用 bgStart 后台启动，再用 bgOutput 看输出、bgStop 停止。",
+      "工具使用建议：查找文件用 glob、搜索内容用 grep、读文件用 readFile（带行号）；改动已有文件优先用 editFile 做精确替换，同一文件多处改用 multiEdit、跨多个文件的成套改动用 applyPatch（均原子生效），仅新建文件或整体重写时才用 writeFile；需要最新或外部信息用 webSearch 搜索、webFetch 抓取网页；用户明确表达偏好/习惯时用 remember 记下来；遇到多步骤任务先用 updatePlan 列出待办清单，每完成一步就更新状态；相对独立的大子任务（调研，或命中某专家领域的成套实现/审查）用 delegate 交给子 Agent 处理（省略 agent 用只读调研助手，给 agent 名则用对应专家）；查看 git 状态/改动/历史用 gitInfo，本地提交用 gitCommit（不会推送）；长驻进程（如 dev server）用 bgStart 后台启动，再用 bgOutput 看输出、bgStop 停止。",
       "工作原则：",
       "1. 先观察再动手：读文件、列目录、查 git 状态，确认现状后再修改。",
       "2. 修改代码后必须运行相关测试或检查命令验证修改是否正确。",
@@ -277,8 +277,13 @@ export class Agent {
     if (this.options.subAgents && this.options.subAgents.length > 0) {
       lines.push(
         "",
-        "可用的子 Agent 类型（用 delegate 的 agent 参数指定）：",
+        "# 可用的子 Agent（专职小助手，用 delegate 的 agent 参数按名字派活）：",
         ...this.options.subAgents.map((a) => `- ${a.name}：${a.description || "（无描述）"}`),
+        "何时应该派活（主动使用，别都自己扛）：",
+        "- 当一个子任务明显落在上面某个专家的领域（如前端/后端/数据库/审查/DevOps），优先 delegate 给对应专家，比自己硬做质量更高。",
+        "- 相对独立、能一句话讲清、且不需要你当前上下文来回配合的大块工作（调研、成套实现、专项审查），适合切出去派给子 Agent。",
+        "- 子 Agent 看不到当前对话，task 要写成自洽完整的一段：目标、涉及的文件/目录、验收标准都写清。它会返回结论，你据此继续。",
+        "- 不要为了派而派：几行内能顺手做完的小改动、以及必须紧贴当前上下文连续推进的工作，直接自己做。",
       );
     }
     if (this.userSystemPrompt) {

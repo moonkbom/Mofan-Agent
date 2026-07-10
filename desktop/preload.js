@@ -101,6 +101,7 @@ contextBridge.exposeInMainWorld("agentAPI", {
   readConfig: () => ipcRenderer.invoke("read-config"),
   envInfo: () => ipcRenderer.invoke("env-info"),
   run: (prompt, mode, permMode, convId, images, projectDir, engine) => ipcRenderer.send("run", { prompt, mode, permMode, convId, images, projectDir, engine }),
+  runsActive: () => ipcRenderer.invoke("runs-active"),
   readImageBase64: (p) => ipcRenderer.invoke("read-image-base64", p),
   interrupt: (convId) => ipcRenderer.send("interrupt", convId),
   rewindHistory: (userIndex) => ipcRenderer.invoke("rewind-history", userIndex),

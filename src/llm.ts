@@ -306,14 +306,17 @@ export class LLM {
           .filter((p) => typeof p.text === "string")
           .map((p) => p.text)
           .join("");
-        // 带图片的消息转成多模态 content 数组（OpenAI 兼容 image_url）；纯文本保持字符串（兼容性最好）。
-        const images = parts.filter((p) => p.inlineData);
-        if (images.length > 0) {
+        // 带图片/视频的消息转成多模态 content 数组；纯文本保持字符串（兼容性最好）。
+        // 图片走 image_url；视频走 video_url（OpenAI 兼容的原生视频格式，MiMo / Qwen-VL 等支持——模型直接读整段视频）。
+        const media = parts.filter((p) => p.inlineData);
+        if (media.length > 0) {
           const blocks: Array<Record<string, unknown>> = [];
           if (text.length > 0) blocks.push({ type: "text", text });
-          for (const p of images) {
+          for (const p of media) {
             const d = p.inlineData!;
-            blocks.push({ type: "image_url", image_url: { url: `data:${d.mimeType};base64,${d.data}` } });
+            const url = `data:${d.mimeType};base64,${d.data}`;
+            if (/^video\//.test(d.mimeType)) blocks.push({ type: "video_url", video_url: { url } });
+            else blocks.push({ type: "image_url", image_url: { url } });
           }
           messages.push({ role: "user", content: blocks });
         } else if (text.length > 0) {

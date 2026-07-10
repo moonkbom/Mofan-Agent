@@ -41,3 +41,17 @@ export async function writeMemory(content: string, file?: string): Promise<void>
   await fs.mkdir(path.dirname(target), { recursive: true });
   await fs.writeFile(target, content.trim() + "\n", "utf-8");
 }
+
+/**
+ * 同时读取全局记忆 + 项目独立记忆，合并后注入系统提示词。
+ * 之前启动时 loadMemory() 无参只读全局，但自动记忆写入项目本地——读写路径分叉，项目记忆永不生效。
+ * 这里合并：全局用户偏好始终生效；项目记忆存在时追加在后。写入路径仍由各自的 file 参数控制，不污染全局。
+ */
+export async function loadMergedMemory(projectFile?: string): Promise<string> {
+  const globalMemory = await loadMemory();
+  if (!projectFile) return globalMemory;
+  const projectMemory = await loadMemory(projectFile);
+  if (!projectMemory) return globalMemory;
+  if (!globalMemory) return projectMemory;
+  return `${globalMemory}\n\n# --- 项目独立记忆 ---\n${projectMemory}`;
+}
