@@ -2086,13 +2086,15 @@
           '<button data-v="enter" class="' + ((state.settings.sendKey || "enter") === "enter" ? "on" : "") + '">Enter</button>' +
           '<button data-v="cmdenter" class="' + (state.settings.sendKey === "cmdenter" ? "on" : "") + '">⌘ Enter</button>' + "</div></div>" +
         '<div class="row"><div class="rmain"><div class="rt">自动验证（跑→修→重跑）</div><div class="rd">改完代码自动跑测试/构建，失败就分析根因修到通过——对标 Claude Code 的默认习惯。关掉则只在你要求时验证。</div></div><div class="toggle ' + (state.settings.verifyLoop !== false ? "on" : "") + '" id="verifyTog"></div></div>' +
-        '<div class="row"><div class="rmain"><div class="rt">命令沙箱（系统级写保护）</div><div class="rd">Agent 跑的命令只能写项目目录和临时/缓存目录，其他位置由 macOS 内核直接拦——全自动模式的兜底保险。个别工具写不进特殊路径时可临时关闭。</div></div><div class="toggle ' + (state.settings.sandboxCmd !== false ? "on" : "") + '" id="sandboxTog"></div></div></div>';
+        '<div class="row"><div class="rmain"><div class="rt">命令沙箱（系统级写保护）</div><div class="rd">Agent 跑的命令只能写项目目录和临时/缓存目录，其他位置由 macOS 内核直接拦——全自动模式的兜底保险。个别工具写不进特殊路径时可临时关闭。</div></div><div class="toggle ' + (state.settings.sandboxCmd !== false ? "on" : "") + '" id="sandboxTog"></div></div>' +
+        '<div class="row"><div class="rmain"><div class="rt">单次任务 token 预算</div><div class="rd">防失控烧钱：一次任务用到 80% 提醒、用完自动停（0 = 不限制）。需模型服务返回用量，API 模型基本都支持；全自动开发每个阶段各算一次。</div></div><input class="mcp-in" id="tokBudget" type="number" min="0" step="10000" style="max-width:130px;flex-shrink:0" placeholder="0 = 不限" value="' + (state.settings.tokenBudget || "") + '"></div></div>';
       body.querySelectorAll("#wmCards .card").forEach((c) => c.addEventListener("click", () => { state.settings.workMode = c.dataset.wm; api.setSettings({ workMode: c.dataset.wm }); renderSetBody(); }));
       body.querySelectorAll("#permRows .toggle").forEach((t) => t.addEventListener("click", () => { state.permMode = t.dataset.perm; api.setSettings({ permMode: state.permMode }); paintComposerMeta(); renderSetBody(); }));
       $("modelSelect").addEventListener("click", (e) => openModelMenu(e.currentTarget));
       body.querySelectorAll("#sendKeySeg button").forEach((b) => b.addEventListener("click", () => { state.settings.sendKey = b.dataset.v; api.setSettings({ sendKey: b.dataset.v }); renderSetBody(); }));
       el("#verifyTog", body).addEventListener("click", async () => { const nv = !(state.settings.verifyLoop !== false); state.settings.verifyLoop = nv; await api.setSettings({ verifyLoop: nv }); renderSetBody(); });
       el("#sandboxTog", body).addEventListener("click", async () => { const nv = !(state.settings.sandboxCmd !== false); state.settings.sandboxCmd = nv; await api.setSettings({ sandboxCmd: nv }); renderSetBody(); });
+      { const tb = el("#tokBudget", body); if (tb) tb.addEventListener("change", async () => { const n = Math.max(0, parseInt(tb.value, 10) || 0); state.settings.tokenBudget = n; await api.setSettings({ tokenBudget: n }); toast(n ? "单次任务预算：" + (n >= 1000 ? (n / 1000) + "k" : n) + " tokens（用完自动停）" : "已取消 token 预算限制"); }); }
     } else if (setPage === "appearance") {
       const cur = state.settings.theme || "iceblue";
       const opt = (id, label, desc) => '<div class="card theme-card ' + (cur === id ? "sel" : "") + '" data-theme="' + id + '"><div class="ct">' + label + '</div><div class="cd">' + desc + "</div></div>";

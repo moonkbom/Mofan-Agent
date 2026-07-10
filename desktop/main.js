@@ -54,7 +54,7 @@ const store = loadStore();
 store.recentProjects = Array.isArray(store.recentProjects) ? store.recentProjects : [];
 store.reasoningByModel = store.reasoningByModel && typeof store.reasoningByModel === "object" ? store.reasoningByModel : {}; // 推理级别按模型各记一份
 store.projectModelMode = store.projectModelMode && typeof store.projectModelMode === "object" ? store.projectModelMode : {}; // 自动模式按项目各记一份（防止在别的对话里开关串到正在跑的项目）
-store.settings = Object.assign({ permMode: "default", workMode: "coding", theme: "iceblue", model: "", customInstructions: "", persona: {}, confineWrites: true, contextBudget: 300000, maxLoops: 200, baseUrl: "", apiKey: "", contextWindow: 0, verifyLoop: true, computerUse: false, computerControl: false, sandboxCmd: true, perProjectMemory: false, autoPlan: true, apiPolishUi: false, reasoningEffort: "" }, store.settings);
+store.settings = Object.assign({ permMode: "default", workMode: "coding", theme: "iceblue", model: "", customInstructions: "", persona: {}, confineWrites: true, contextBudget: 300000, maxLoops: 200, baseUrl: "", apiKey: "", contextWindow: 0, verifyLoop: true, computerUse: false, computerControl: false, sandboxCmd: true, perProjectMemory: false, autoPlan: true, apiPolishUi: false, reasoningEffort: "", tokenBudget: 0 }, store.settings);
 // 一次性迁移：把默认主题切到「冰蓝白」（老用户已存过 theme，故显式迁移一次；之后用户可自由改）。
 if (!store.settings.themeMigratedIceblue) { store.settings.theme = "iceblue"; store.settings.themeMigratedIceblue = true; saveStore(); }
 store.connProfiles = Array.isArray(store.connProfiles) ? store.connProfiles : []; // 保存的连接（本地/API 一键切换）
@@ -2071,9 +2071,24 @@ ipcMain.on("run", async (e, payload) => {
     // 记录本地这轮的结束原因：stuck（卡死循环）/ max_loops（步数耗尽）说明「本地搞不定」，触发 API 接手。
     let finishEv = null;
     let lastSave = Date.now();
+    // 单次任务 token 预算（0=不限）：防失控烧钱——80% 提醒一次，用完自动停（需服务器返回 usage，API 模型基本都支持；本地模型不报 usage 则不触发）。
+    const tokenBudget = parseInt(store.settings.tokenBudget, 10) || 0;
+    const budgetStart = (s.llm && s.llm.totalUsage && s.llm.totalUsage.totalTokens) || 0;
+    let budgetWarned = false;
     for await (const ev of runner.run(input, abort.signal, runImages.length ? runImages : undefined)) {
       if (ev && ev.type === "finish") finishEv = ev;
       e.sender.send("event", Object.assign({ convId: runConvId }, ev));
+      if (tokenBudget > 0 && ev && ev.type === "loop") { // 每轮开头查一次（上一轮的 usage 此时已累计）
+        const used = ((s.llm && s.llm.totalUsage && s.llm.totalUsage.totalTokens) || 0) - budgetStart;
+        if (!budgetWarned && used > tokenBudget * 0.8 && used < tokenBudget) {
+          budgetWarned = true;
+          emit({ type: "text_delta", text: "\n\n⚠️ 本次任务已用约 " + used + " tokens，接近预算 " + tokenBudget + " 的上限。\n\n" });
+        }
+        if (used >= tokenBudget) {
+          emit({ type: "text_delta", text: "\n\n⛔ 已达单次任务 token 预算（" + used + "/" + tokenBudget + "），自动停止以防失控消耗。可在 设置→常规 调高预算，或直接发消息继续。\n\n" });
+          abort.abort();
+        }
+      }
       // 实时存盘：运行过程中每约 8 秒把历史写盘一次——中途切走/意外退出也不丢记录（不只在开头结尾存）。
       if (mode !== "plan" && Date.now() - lastSave > 8000) {
         lastSave = Date.now();

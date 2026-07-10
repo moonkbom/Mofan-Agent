@@ -251,8 +251,13 @@ export class Agent {
 
   /** 组装系统提示词：默认人设 + 工作目录 + 工具清单 + 用户自定义。 */
   private buildSystemPrompt(): string {
+    // 当前日期时间（每次 run 重建系统提示，故始终新鲜）：写文档、查资料、定计划都需要知道"今天是哪天"。
+    const now = new Date();
+    const weekday = "日一二三四五六"[now.getDay()];
+    const nowStr = `${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日 周${weekday} ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}（本地时区）`;
     const lines: string[] = [
       "你是一个自主的命令行编程 Agent，能够通过工具查看文件、执行命令、修改代码来解决用户的问题。",
+      `当前日期时间：${nowStr}。涉及日期/年份/“最新”判断时以此为准，不要凭训练数据猜今天是哪天。`,
       `当前工作目录：${this.options.cwd}`,
       `可用工具：${this.registry.names.join(", ")}。`,
       "工具使用建议：查找文件用 glob、搜索内容用 grep、读文件用 readFile（带行号）；改动已有文件优先用 editFile 做精确替换，同一文件多处改用 multiEdit、跨多个文件的成套改动用 applyPatch（均原子生效），仅新建文件或整体重写时才用 writeFile；需要最新或外部信息用 webSearch 搜索、webFetch 抓取网页；用户明确表达偏好/习惯时用 remember 记下来；遇到多步骤任务先用 updatePlan 列出待办清单，每完成一步就更新状态；相对独立的大子任务（调研，或命中某专家领域的成套实现/审查）用 delegate 交给子 Agent 处理（省略 agent 用只读调研助手，给 agent 名则用对应专家）；查看 git 状态/改动/历史用 gitInfo，本地提交用 gitCommit（不会推送）；长驻进程（如 dev server）用 bgStart 后台启动，再用 bgOutput 看输出、bgStop 停止。",
