@@ -696,6 +696,24 @@ async function buildSession(cwd) {
   if (store.settings.computerControl) { for (const t of computerControlToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } } // 模拟点击/键入（默认关，每次审批）
   for (const t of githubToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } // GitHub 只读三件套（无 Token 也可用）
   if (store.githubTokenEnc) { for (const t of githubWriteToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } } // GitHub 建仓/上传（连了 Token 才有）
+  // remember 工具换成「项目感知」版：开了项目独立记忆就写项目文件（核心原版永远写全局，会让项目约定污染全局）；
+  // 写完顺手热更新当前 agent 的记忆，本会话下一句话即生效（holder 在 agent 构建后回填）。
+  const rememberHolder = { agent: null };
+  try {
+    registry.unregister("remember");
+    registry.register({
+      name: "remember",
+      description: "记住关于用户的长期偏好/习惯/约定，写入长期记忆（开了项目独立记忆则记到本项目），后续会话也会遵循。仅在用户明确表达偏好或要求记住时使用。",
+      parameters: { type: "OBJECT", properties: { note: { type: "STRING", description: "要记住的一句话（用户的偏好/习惯/约定）" } }, required: ["note"] },
+      async execute(args) {
+        const note = String((args && args.note) || "").trim();
+        if (!note) return { ok: false, output: "参数 note 必须为非空字符串" };
+        try { await c.memory.appendMemory(note, memoryFileFor(cwd)); } catch (e2) { return { ok: false, output: "记忆写入失败：" + String((e2 && e2.message) || e2) }; }
+        try { if (rememberHolder.agent) rememberHolder.agent.addMemory(note); } catch (e2) { logErr("remember", e2); }
+        return { ok: true, output: "已记住：" + note };
+      },
+    });
+  } catch (e2) { logErr("rememberWrap", e2); }
   // 委派分级（对标 Codex）：off=不给派活工具；explicit=仅用户明示才派；proactive=命中专家领域主动派（默认）。
   const delegateMode = store.settings.delegateMode || "proactive";
   if (delegateMode === "off") { try { registry.unregister("delegate"); registry.unregister("delegateMany"); } catch (e2) { logErr("main", e2); } }
@@ -704,6 +722,7 @@ async function buildSession(cwd) {
   const perms = await c.permissions.loadPermissions(cwd); // 细粒度 allow/deny 规则
   const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, goal: store.goals[cwd] || "", userSystemPrompt: composeUserPrompt(), subAgents, delegatePolicy: delegateMode === "explicit" ? "explicit" : "proactive", hooks, checkPermission: (t, a) => perms.check(t, a), maxLoops: store.settings.maxLoops || 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: ctxWin, verifyLoop: store.settings.verifyLoop !== false, mutatingTools: CONTROL_TOOLS, autoMemory: c.autoMemory.createAutoMemory(llm, true, () => memoryFileFor(cwd), strongLLMForMemory) });
   agent.setConfirm(decideApproval);
+  rememberHolder.agent = agent; // remember 工具热更新回填
   const planner = c.runtime.makePlanner(llm, cwd, pc, memory);
   currentSessionId = c.session.newSessionId();
   // 接入 MCP 外部工具（不阻塞会话构建，连上后自动可用）。
@@ -838,7 +857,7 @@ ipcMain.handle("fork-session", async (_e, id) => {
     const src = await c.session.loadSession(currentCwd, id);
     if (!src) return null;
     const newId = c.session.newSessionId();
-    await c.session.saveSession(currentCwd, newId, src.history, (src.title || "对话") + " 副本");
+    await c.session.saveSession(currentCwd, newId, src.history, (src.title || "对话") + " 副本", src.archive || []);
     return { id: newId };
   } catch { return null; }
 });
@@ -849,10 +868,12 @@ ipcMain.handle("resume-session", async (_e, id) => {
   if (!saved) return null;
   // 有任务在跑：给切过去的对话建全新会话，正在跑的那个退休、继续后台跑完。
   const s = runs.size > 0 ? (sess = await buildSession(currentCwd)) : await ensureSession();
-  s.agent.importHistory(saved.history);
+  s.agent.importHistory(saved.history); // LLM 上下文只装压缩后的历史（省 token）
+  if (saved.archive && saved.archive.length && typeof s.agent.importArchived === "function") s.agent.importArchived(saved.archive); // 归档随会话恢复，后续保存不丢
   s.checkpoints = []; // 检查点只对本进程内产生的改动有效，换对话即失效
   currentSessionId = saved.id;
-  return { id: saved.id, title: saved.title, history: saved.history };
+  // 展示给用户的是完整记录：归档的早期原文 + 当前历史（压缩不丢档）。
+  return { id: saved.id, title: saved.title, history: [...(saved.archive || []), ...saved.history] };
 });
 
 ipcMain.handle("new-session", async () => {
@@ -1899,7 +1920,7 @@ async function runScheduledTask(task) {
       else if (ev.type === "text" && !sawDelta) finalText = ev.text;
     }
     const id = c.session.newSessionId();
-    await c.session.saveSession(cwd, id, agent.exportHistory(), "⏰ " + task.prompt.slice(0, 28));
+    await c.session.saveSession(cwd, id, agent.exportHistory(), "⏰ " + task.prompt.slice(0, 28), agent.archivedHistory);
     task.lastRun = startedAt; task.lastResult = (finalText || "已完成").replace(/\s+/g, " ").trim().slice(0, 200); task.lastSessionId = id;
   } catch (err) {
     task.lastRun = startedAt; task.lastResult = "出错：" + String((err && err.message) || err);
@@ -2008,6 +2029,13 @@ ipcMain.on("run", async (e, payload) => {
     runSess = s; runConvId = currentSessionId;
     // 锁定本次运行的工作目录：全程用它，不受用户切别的项目改动全局 currentCwd 的影响（否则会污染到别的项目）。
     const runCwd = (s.ctx && s.ctx.cwd) || currentCwd;
+    // 记忆热刷新：每次任务开始前从文件重载合并记忆——自动记忆/remember 上一轮刚写的内容，下一句话就生效
+    // （原来只在建会话时读一次，长会话/切对话都看不到新记忆，直到偶然重建才更新）。
+    try {
+      const freshMem = await c.memory.loadMergedMemory(memoryFileFor(runCwd));
+      if (s.agent && typeof s.agent.setMemory === "function") s.agent.setMemory(freshMem);
+      if (mode === "plan" && s.planner && typeof s.planner.setMemory === "function") s.planner.setMemory(freshMem);
+    } catch (e2) { logErr("memRefresh", e2); }
     // 记录运行开始时的 git 版本 → 收尾时用 runDiff 拿「本轮全部改动」（含运行中已 commit 的部分），审查/精修才不会看到空白。
     let startRef = "";
     try { startRef = require("child_process").execFileSync("git", ["-C", runCwd, "rev-parse", "HEAD"], { timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).toString().trim(); } catch (e) { startRef = ""; }
@@ -2107,7 +2135,7 @@ ipcMain.on("run", async (e, payload) => {
       // 实时存盘：运行过程中每约 8 秒把历史写盘一次——中途切走/意外退出也不丢记录（不只在开头结尾存）。
       if (mode !== "plan" && Date.now() - lastSave > 8000) {
         lastSave = Date.now();
-        try { await c.session.saveSession(runCwd, runConvId, s.agent.exportHistory()); } catch (e2) { logErr("main", e2); }
+        try { await c.session.saveSession(runCwd, runConvId, s.agent.exportHistory(), undefined, s.agent.archivedHistory); } catch (e2) { logErr("main", e2); }
       }
     }
 
@@ -2208,7 +2236,7 @@ ipcMain.on("run", async (e, payload) => {
     if (mode !== "plan") {
       const c = await loadCore();
       // 存到运行时捕获的对话 ID（期间用户可能已切到别的对话）。
-      await c.session.saveSession(runCwd, runConvId, s.agent.exportHistory());
+      await c.session.saveSession(runCwd, runConvId, s.agent.exportHistory(), undefined, s.agent.archivedHistory);
       // 强模型阶段用的是独立会话：把它这轮的完整历史同步回主（本地）会话，保证下一阶段（本地）能接着看到、对话记录不被覆盖。
       if (strongEph && sess && sess.agent && sess !== s) { try { sess.agent.importHistory(s.agent.exportHistory()); } catch (e2) { logErr("strong-sync", e2); } }
     }
@@ -2362,7 +2390,7 @@ function rewindHistoryTo(s, userIndex) {
 ipcMain.handle("rewind-history", async (_e, userIndex) => {
   const s = await ensureSession();
   rewindHistoryTo(s, userIndex);
-  try { const c = await loadCore(); await c.session.saveSession(currentCwd, currentSessionId, s.agent.exportHistory()); } catch (e2) { logErr("main", e2); }
+  try { const c = await loadCore(); await c.session.saveSession(currentCwd, currentSessionId, s.agent.exportHistory(), undefined, s.agent.archivedHistory); } catch (e2) { logErr("main", e2); }
   return true;
 });
 // 一体化回溯（对标 Claude Code checkpoints）：对话回到第 N 条用户消息之前，
@@ -2376,7 +2404,7 @@ ipcMain.handle("rewind-checkpoint", async (_e, userIndex) => {
   }
   s.checkpoints = s.checkpoints.filter((c) => c.userIndex < userIndex); // 之后的检查点随之失效
   rewindHistoryTo(s, userIndex);
-  try { const c = await loadCore(); await c.session.saveSession(currentCwd, currentSessionId, s.agent.exportHistory()); } catch (e2) { logErr("main", e2); }
+  try { const c = await loadCore(); await c.session.saveSession(currentCwd, currentSessionId, s.agent.exportHistory(), undefined, s.agent.archivedHistory); } catch (e2) { logErr("main", e2); }
   return { filesRestored, hadCheckpoint: !!cp };
 });
 

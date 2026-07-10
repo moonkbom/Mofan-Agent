@@ -24,6 +24,8 @@ export interface SavedSession {
   title: string;
   updatedAt: string;
   history: LLMContent[];
+  /** 被上下文压缩归档的早期原文（展示/存档用；恢复时不进 LLM 上下文）。 */
+  archive?: LLMContent[];
 }
 
 export interface SessionMeta {
@@ -48,27 +50,33 @@ function deriveTitle(history: LLMContent[]): string {
   return text.replace(/\s+/g, " ").trim().slice(0, 40) || "会话";
 }
 
-/** 保存/更新一条会话；空历史不写。未给 title 时沿用旧标题或自动推导。 */
+/** 保存/更新一条会话；空历史不写。未给 title/archive 时沿用旧值（archive 绝不因一次未传而丢）。 */
 export async function saveSession(
   cwd: string,
   id: string,
   history: LLMContent[],
   title?: string,
+  archive?: LLMContent[],
 ): Promise<void> {
   if (history.length === 0) return;
   const dir = projectDir(cwd);
   await fs.mkdir(dir, { recursive: true });
   let finalTitle = title;
-  if (!finalTitle) {
+  let finalArchive = archive;
+  if (!finalTitle || finalArchive === undefined) {
     try {
       const prev = JSON.parse(await fs.readFile(sessionFile(cwd, id), "utf-8")) as SavedSession;
-      finalTitle = prev.title;
+      if (!finalTitle) finalTitle = prev.title;
+      if (finalArchive === undefined) finalArchive = prev.archive;
     } catch {
       /* 无旧文件 */
     }
   }
   if (!finalTitle) finalTitle = deriveTitle(history);
-  const data: SavedSession = { id, cwd, title: finalTitle, updatedAt: new Date().toISOString(), history };
+  const data: SavedSession = {
+    id, cwd, title: finalTitle, updatedAt: new Date().toISOString(), history,
+    ...(finalArchive && finalArchive.length > 0 ? { archive: finalArchive } : {}),
+  };
   await fs.writeFile(sessionFile(cwd, id), JSON.stringify(data), "utf-8");
 }
 

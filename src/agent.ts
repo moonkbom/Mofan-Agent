@@ -358,7 +358,23 @@ export class Agent {
   /** 导入历史（用于会话恢复），替换当前历史并重置字符缓存。 */
   importHistory(history: Content[]): void {
     this.history = [...history];
+    this.archived_ = []; // 新导入的会话：归档由调用方随后 importArchived 恢复（若有）
     this.recomputeHistoryChars();
+  }
+
+  // ── 压缩归档：被压缩摘要掉的早期原文（只用于展示/存档，不进 LLM 上下文）──
+  // 上下文该压缩，但用户的对话记录不该跟着丢：compactCore 把被摘要的原文推进这里，
+  // 会话保存时一并落盘，重开对话仍能看到完整记录。
+  private archived_: Content[] = [];
+
+  /** 被压缩归档的早期原文（展示用，不参与模型上下文）。 */
+  get archivedHistory(): Content[] {
+    return [...this.archived_];
+  }
+
+  /** 恢复归档（会话恢复时由调用方传入存盘的 archive）。 */
+  importArchived(archive: Content[]): void {
+    this.archived_ = Array.isArray(archive) ? [...archive] : [];
   }
 
   /** 提示词优化：把口语需求改写成清晰、结构化、便于执行的提示词。 */
@@ -881,6 +897,7 @@ export class Agent {
     }
 
     const summary = await this.summarize(older, signal, instruction);
+    this.archived_.push(...older); // 原文进归档（存盘展示用），LLM 上下文只留摘要——记录不丢、上下文不胀
     // 摘要以 user+model 成对注入，保证与后续 recent（以 user 开头）交替合法。
     this.history = [
       { role: "user", parts: [{ text: "（以下是此前较早对话的压缩摘要，供你参考上下文）" }] },
