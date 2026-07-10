@@ -1015,6 +1015,9 @@
   // 每轮回复完成后的页脚：时间点 · 耗时 · 本轮 tokens（对标参考图「9m 53s · 2.9k令牌」）。
   const fmtDur = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); if (s < 60) return s + "s"; return Math.floor(s / 60) + "m " + (s % 60) + "s"; };
   const fmtTok = (n) => { n = n || 0; return n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n); };
+  // 字符→token 粗略换算（中英+代码混合的经验值）。服务器不返回真实 usage 时用它估算，估算值前面带「~」。
+  const CHARS_PER_TOK = 3.3;
+  const estTok = (chars) => Math.round((chars || 0) / CHARS_PER_TOK);
   function addRunFooter(ctx) {
     // 完成时把 bot 气泡已有的时间页脚补上「耗时 · 本轮令牌」；气泡是 ensureBot 建的一定有 .run-meta，找不到就取最后一条 bot。
     let turn = state.curMd && state.curMd.closest ? state.curMd.closest(".turn.bot") : null;
@@ -1022,7 +1025,9 @@
     const now = Date.now();
     const parts = [fmtClock(now)];
     if (state.runStartTs) parts.push(fmtDur(now - state.runStartTs));
-    const tk = ctx && ctx.runTokens; if (tk) parts.push(fmtTok(tk) + "令牌");
+    const tk = ctx && ctx.runTokens;
+    if (tk) parts.push(fmtTok(tk) + "令牌");
+    else if (ctx && ctx.chars > 0) parts.push("~" + fmtTok(estTok(ctx.chars)) + "令牌"); // 服务器没报 usage：按上下文字符估算本轮令牌
     const txt = "✳ " + parts.join(" · ");
     if (turn) { let f = turn.querySelector(".run-meta"); if (!f) { f = document.createElement("div"); f.className = "run-meta"; turn.appendChild(f); } f.textContent = txt; }
     else { const f = document.createElement("div"); f.className = "run-meta"; f.textContent = txt; thread.appendChild(f); }
@@ -1324,19 +1329,29 @@
     // 队列里还有消息且不是被中断的 → 自动发下一条（对标 Claude Code 消息队列）。
     if (state.queue.length && !state.qPaused) { const q = state.queue.shift(); renderQueue(); doSend(q.text, q.atts); }
   });
-  // 上下文用量指示（对标 Claude Code："还有多少空间到自动压缩"）：≥50% 才出现，颜色随占用加深。
+  // 上下文用量指示（对标 Claude Code："还有多少空间到自动压缩"）：一有内容就显示，颜色随占用加深。
+  // 优先用真实 token/窗口；服务器不返回 usage 时按字符估算 token（带「~」），窗口未知则退回字符预算。
   function updateCtxUse(ctx) {
-    let pct = 0;
-    if (ctx && ctx.window > 0 && ctx.tokens > 0) pct = ctx.tokens / ctx.window;
-    else if (ctx && ctx.budget > 0) pct = (ctx.chars || 0) / ctx.budget;
-    const show = pct >= 0.5;
+    let pct = 0, est = false, tokShown = 0, winShown = 0;
+    if (ctx && ctx.window > 0 && ctx.tokens > 0) { pct = ctx.tokens / ctx.window; tokShown = ctx.tokens; winShown = ctx.window; }
+    else if (ctx && ctx.window > 0 && ctx.chars > 0) { tokShown = estTok(ctx.chars); winShown = ctx.window; pct = tokShown / ctx.window; est = true; }
+    else if (ctx && ctx.budget > 0 && ctx.chars > 0) { pct = ctx.chars / ctx.budget; est = true; }
     document.querySelectorAll(".ctx-use").forEach((s) => {
-      if (!show) { s.textContent = ""; return; }
-      const p = Math.min(100, Math.round(pct * 100));
-      s.textContent = " · 上下文 " + p + "%";
+      if (pct <= 0) { s.textContent = ""; s.title = ""; return; }
+      const p = Math.min(100, Math.max(1, Math.round(pct * 100)));
+      // 有窗口时顺带显示「已用/窗口」token 数，一眼看清；没窗口只显示百分比。
+      const tokPart = winShown > 0 ? " " + (est ? "~" : "") + fmtTok(tokShown) + "/" + fmtTok(winShown) : "";
+      s.textContent = " · 上下文 " + (est && winShown === 0 ? "~" : "") + p + "%" + tokPart;
       s.style.color = p >= 85 ? "var(--red)" : p >= 65 ? "var(--amber)" : "";
-      s.title = "上下文用量约 " + p + "%，到 90% 会自动整理成记忆、无缝继续";
+      s.title = "上下文用量约 " + p + "%" + (est ? "（按字符估算）" : "") + "，到 90% 会自动整理成记忆、无缝继续";
     });
+  }
+  // 主动拉一次当前上下文用量（不必等某轮跑完）：切换对话、启动时刷新，让指示条随时有数。
+  async function refreshCtxUse() {
+    try {
+      const st = await api.getStatus();
+      if (st) updateCtxUse({ tokens: st.contextTokens, window: st.contextWindow, chars: st.contextChars, budget: st.contextBudget });
+    } catch (e) { console.warn("agent-ui", e); }
   }
   api.onApprovalRequest(({ id, req }) => addApprovalCard(id, req));
   document.addEventListener("keydown", (e) => {
@@ -1696,6 +1711,7 @@
     state.viewDirty = isConvRunning(id);
     if (state.viewDirty) showThinking("任务在后台进行中…完成后自动刷新");
     renderConvs(); renderTopbar(); syncSend(); scrollDown(true);
+    refreshCtxUse(); // 切进对话即刷新上下文用量，不必等某轮跑完
   }
 
   /* ═══════════ 设置界面 ═══════════ */
