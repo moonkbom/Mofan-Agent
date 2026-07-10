@@ -6,7 +6,7 @@
   const V = window.Vendor || {};
   const api = window.agentAPI || {
     getInfo: async () => ({ model: "预览模式", cwd: "", settings: {}, projects: [] }),
-    selectFolder: async () => null, openProject: async () => null, listProjects: async () => [],
+    selectFolder: async () => null, openProject: async () => null, enterGeneral: async () => ({ cwd: "~/Mofan", general: true, model: "预览模型" }), transcribeAudio: async () => ({ ok: false, error: "预览模式不支持语音转写" }), setReasoning: async (l) => ({ ok: true, level: l }), listProjects: async () => [],
     listSessions: async () => [], searchSessions: async () => [], resumeSession: async () => null, newSession: async () => ({ id: null }), forkSession: async () => ({ id: "fork" }),
     getSettings: async () => ({}), setSettings: async (p) => p, listSkills: async () => [],
     listModels: async () => ({ current: "预览模型", models: ["预览模型"] }), setModel: async () => null,
@@ -59,6 +59,7 @@
     sideMode: "convs", // 左栏内容：convs=对话列表 | files=文件树（Codex 左栏 File Explorer）
     mcpPrompts: [],
     drafts: {}, // 每个对话/主页的输入框草稿（切走再切回来不丢）
+    general: true, // 「普通对话」模式：没选任何项目，无项目的普通聊天（对齐 Codex）
   };
   // 草稿键：按当前视图（对话/主页）分开存，切对话互不覆盖。
   const draftKey = () => state.activeConv || "__home__";
@@ -184,6 +185,7 @@
     model.addEventListener("click", (e) => openModelMenu(e.currentTarget));
     add.addEventListener("click", (e) => { e.stopPropagation(); openAddMenu(e.currentTarget, inst); });
     el(".opt", host).addEventListener("click", () => optimizeText(inst));
+    { const mb = el(".mic", host); if (mb) mb.addEventListener("click", () => toggleMic(inst)); }
     return inst;
   }
   async function optimizeText(inst) {
@@ -208,6 +210,43 @@
         setTimeout(() => inst.ta.addEventListener("input", clear), 0); // 用户再编辑即退出还原态
       } else { label.textContent = "优化"; }
     } catch (e) { console.warn("agent-ui", e); label.textContent = "优化"; } finally { inst.optimizing = false; btn.classList.remove("busy"); inst.ta.focus(); }
+  }
+  /* ── 语音输入：录音 → 发到当前连接的 /audio/transcriptions 转文字 → 插入输入框 ── */
+  let micRec = null, micChunks = [], micStream = null, micInst = null, micBusy = false;
+  function setMicUI(st) {
+    for (const c of composers) { const b = el(".mic", c.host); if (!b) continue;
+      b.classList.toggle("rec", st === "rec"); b.classList.toggle("busy", st === "busy");
+      b.title = st === "rec" ? "点击停止并转写" : st === "busy" ? "转写中…" : "语音输入（说话转文字）";
+    }
+  }
+  async function toggleMic(inst) {
+    if (micBusy) return;
+    if (micRec && micRec.state === "recording") { micRec.stop(); return; } // 再点一次 = 停止并转写
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { addNotice("此环境不支持麦克风录音", true); return; }
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+    catch (e) { addNotice("拿不到麦克风：" + (e && e.message || e) + "（macOS 需在 系统设置 → 隐私与安全性 → 麦克风 里允许 Mofan）", true); return; }
+    micStream = stream; micInst = inst; micChunks = [];
+    let mime = "audio/webm";
+    try { if (window.MediaRecorder && !MediaRecorder.isTypeSupported(mime)) mime = MediaRecorder.isTypeSupported("audio/mp4") ? "audio/mp4" : ""; } catch (e) { mime = ""; }
+    try { micRec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream); }
+    catch (e) { addNotice("录音初始化失败：" + (e && e.message || e), true); try { stream.getTracks().forEach((t) => t.stop()); } catch (e2) {} return; }
+    micRec.ondataavailable = (ev) => { if (ev.data && ev.data.size) micChunks.push(ev.data); };
+    micRec.onstop = async () => {
+      try { micStream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+      const type = (micRec && micRec.mimeType) || mime || "audio/webm";
+      const blob = new Blob(micChunks, { type }); micRec = null;
+      if (!blob.size) { setMicUI("idle"); return; }
+      micBusy = true; setMicUI("busy");
+      try {
+        const b64 = await new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).replace(/^data:[^,]+,/, "")); fr.onerror = rej; fr.readAsDataURL(blob); });
+        const r = await api.transcribeAudio({ base64: b64, mime: type });
+        if (r && r.ok && r.text) insertAtCursor(micInst || composers[composers.length - 1], r.text);
+        else addNotice("语音转写失败：" + ((r && r.error) || "未知错误"), true);
+      } catch (e) { addNotice("语音转写出错：" + (e && e.message || e), true); }
+      finally { micBusy = false; setMicUI("idle"); }
+    };
+    micRec.start(); setMicUI("rec");
   }
   /* ── Vim 模式（子集）：Esc 进普通模式，h j k l 移动、i a o 插入、x dd 删除、0 $ w b G 跳转 ── */
   function vimSet(inst, normal) { inst.vimNormal = normal; const c = el(".composer", inst.host); if (c) c.classList.toggle("vim-normal", normal); }
@@ -306,14 +345,11 @@
       c.model.innerHTML = state.engine
         ? '<span class="apirun-live" title="现在正由 API 模型干活，结束后自动回到本地模型">⚡' + escapeHtml((state.engine.label || "API") + " · " + (state.engine.phase || "工作") + "中") + "</span>"
         : '<span class="mtag">模型</span><span>' + escapeHtml(short || "模型") + '</span>' + autoTag + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>';
-      // 项目文件夹芯片：可点击 → 换文件夹 / 新建项目（title 显示完整路径）。没打开项目时显示「选择文件夹」。
-      const folderLabel = state.projectName || "选择项目文件夹";
-      const folderChip = '<button class="ctx-chip cwd-chip" title="' + escapeHtml(state.cwd || "点击选择项目文件夹") + '"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 6.5C3 5.7 3.7 5 4.5 5h4l2 2h9c.8 0 1.5.7 1.5 1.5v9c0 .8-.7 1.5-1.5 1.5h-15C3.7 19 3 18.3 3 17.5v-11z"/></svg>' + escapeHtml(folderLabel) + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:11px;height:11px"><path d="M6 9l6 6 6-6"/></svg></button>';
+      // 工作区切换已挪到顶栏芯片（点顶栏「普通对话/项目名」即可切）；输入框只在开了「计划模式」时才出现这一行，
+      // 平时不占高度 —— 让输入框像 Claude Code 一样默认紧凑，仅在有内容（计划/附件）时才伸展。
       const planChip = state.planOnce ? '<span class="ctx-chip plan-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 11l3 3 8-8M4 7h6M4 12h4M4 17h8"/></svg>计划模式<button class="chip-x" title="取消">✕</button></span>' : "";
-      const chips = planChip + folderChip;
-      c.ctxRow.style.display = chips ? "flex" : "none"; c.ctxRow.innerHTML = chips;
+      c.ctxRow.style.display = planChip ? "flex" : "none"; c.ctxRow.innerHTML = planChip;
       const x = el(".plan-chip .chip-x", c.ctxRow); if (x) x.addEventListener("click", () => { state.planOnce = false; paintComposerMeta(); });
-      const cc = el(".cwd-chip", c.ctxRow); if (cc) cc.addEventListener("click", (e) => openCwdMenu(e.currentTarget));
     }
     // 输入框下方提示：随连接真实变化（本地=数据不出机；API=会发到远端）
     const local = !state.baseUrl || /127\.0\.0\.1|localhost|0\.0\.0\.0/.test(state.baseUrl);
@@ -346,10 +382,22 @@
   }
   async function openModelMenu(anchor) {
     // 列出「设置→连接」里加的所有连接（每个=一个可直接切换的模型）+ 当前连接下可选的其他模型。
-    let profs = [];
+    let profs = [], mm = null;
     try { const r = await api.listConnProfiles(); profs = (r && r.profiles) || []; } catch (e) { console.warn("agent-ui", e); }
+    try { mm = await (api.getModelMode ? api.getModelMode() : null); } catch (e) { console.warn("agent-ui", e); }
     const isActive = (p) => p.baseUrl === state.baseUrl && (!p.model || p.model === state.model);
-    let html = "";
+    // 顶部：自动模式开关（本地写 · API 审查 · 本地修）。和「全自动开发」无关——这只是让当前普通对话多一道 API 审查。
+    const autoOn = (mm ? mm.mode : state.modelMode) === "auto";
+    const hasReviewer = !!(mm && mm.reviewerProfile);
+    const rv = (mm && mm.reasoningEffort) || ""; // 当前模型自己的推理级别（按模型各记一份）
+    const rvModel = ((mm && mm.reasoningModel) || state.model || "").replace(/^.*\//, "").slice(0, 20);
+    let html = '<div class="ac-hd">对话模式</div>' +
+      '<div class="menu-item" data-auto="1"><span class="mi-ic">⚡</span><div class="mi-main"><div class="mi-t">自动模式</div><div class="mi-d">' + (autoOn && !hasReviewer ? "⚠ 已开但未设审查模型，去设置指定" : "本地写代码 · API 审查找问题 · 本地修") + '</div></div><span class="mi-switch ' + (autoOn ? "on" : "off") + '">' + (autoOn ? "开" : "关") + '</span></div>' +
+      // 推理级别：按【当前这个模型】单独记；让模型想深一点（high）还是快一点（low）。服务器需支持 reasoning_effort，不支持会自动忽略。
+      '<div class="ac-hd">推理级别 · 仅「' + escapeHtml(rvModel || "当前模型") + '」（高=最深，服务器需支持）</div>' +
+      '<div class="rseg" data-rseg>' + [["", "默认"], ["low", "低"], ["medium", "中"], ["high", "高"]].map(([v, l]) =>
+        '<button data-rv="' + v + '" class="' + (rv === v ? "on" : "") + '">' + l + '</button>').join("") + '</div>' +
+      '<div class="menu-sep"></div>';
     if (profs.length) {
       html += '<div class="ac-hd">连接 / 模型（设置→连接 添加）</div>';
       html += profs.map((p) => '<div class="menu-item ' + (isActive(p) ? "sel" : "") + '" data-prof="' + p.id + '"><span class="mi-check">✓</span><div class="mi-main"><div class="mi-t">' + escapeHtml(p.name) + '</div><div class="mi-d">' + escapeHtml((p.model || "未指定模型").replace(/^.*\//, "")) + (isLocalUrl(p.baseUrl) ? " · 本地" : (p.hasKey ? " · 🔑" : "")) + '</div></div></div>').join("");
@@ -361,6 +409,24 @@
     }
     if (!html) html = '<div class="mi-d" style="padding:8px 10px">还没有可选模型 —— 去「设置→连接」添加</div>';
     openMenu(anchor, html, true);
+    // 自动模式开关：直接在对话里开/关，不必去设置。关掉后就是普通单模型对话。
+    const at = el('[data-auto]', menu);
+    if (at) at.addEventListener("click", async () => {
+      const next = autoOn ? "single" : "auto"; closeMenu();
+      try { await api.setModelMode({ mode: next }); } catch (e) { console.warn("agent-ui", e); }
+      state.modelMode = next; paintComposerMeta();
+      if (next === "auto" && !hasReviewer) toast("已开自动模式，但未指定审查模型 —— 去「设置 → 模型模式」选一个", true);
+      else toast(next === "auto" ? "⚡ 已开启自动模式" : "已切回普通模式（单模型）");
+    });
+    // 推理级别：点分档即生效（菜单不关，便于对比），设错也无妨——服务器不支持会自动忽略。
+    menu.querySelectorAll("[data-rseg] button").forEach((b) => b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      menu.querySelectorAll("[data-rseg] button").forEach((x) => x.classList.toggle("on", x === b));
+      const v = b.dataset.rv || "";
+      let r = null; try { r = await api.setReasoning(v); } catch (err) { console.warn("agent-ui", err); }
+      const mname = ((r && r.model) || state.model || "").replace(/^.*\//, "").slice(0, 20);
+      toast(v ? "🧠 「" + mname + "」推理级别：" + b.textContent + "（仅此模型）" : "「" + mname + "」推理级别：默认", false);
+    }));
     // 点连接档案 → 切换整套连接（地址+模型+密钥），并记成本项目专属模型
     menu.querySelectorAll("[data-prof]").forEach((it) => it.addEventListener("click", async () => {
       closeMenu(); const id = it.dataset.prof, name = (el(".mi-t", it) || {}).textContent || "";
@@ -369,8 +435,8 @@
         state.model = r.model || state.model; state.baseUrl = r.baseUrl || state.baseUrl;
         try { const mm = await api.listModels(); state.models = mm.models || []; if (mm.current) state.model = mm.current; } catch (e) { console.warn("agent-ui", e); }
         paintComposerMeta(); const am = document.getElementById("acctModel"); if (am) am.textContent = state.model;
-        addNotice("已切到「" + name + "」" + (r.connected ? "" : "（⚠ 连接没测通，检查密钥/地址）"), !r.connected);
-      } else addNotice("切换失败", true);
+        toast("已切到「" + name + "」" + (r.connected ? "" : " ⚠ 没测通，检查密钥/地址"), !r.connected);
+      } else toast("切换失败", true);
     }));
     // 点当前连接下的模型 → 只换模型
     menu.querySelectorAll("[data-model]").forEach((it) => it.addEventListener("click", async () => {
@@ -379,16 +445,27 @@
     }));
   }
   // 点输入框下方的项目芯片：换文件夹 / 新建项目 / 切到最近项目。
-  function openCwdMenu(anchor) {
+  function openCwdMenu(anchor, above) {
     const recents = (state.projects || []).filter((p) => p.path !== state.cwd).slice(0, 6);
-    let html = '<div class="ac-hd">项目文件夹</div>' +
+    let html = '<div class="ac-hd">工作区</div>' +
+      '<div class="menu-item add-it' + (state.general ? " sel" : "") + '" data-cwd="general"><span class="mi-ic">💬</span><div class="mi-main"><div class="mi-t">普通对话</div><div class="mi-d">无项目的普通聊天（写文件落在 ~/Mofan）</div></div></div>' +
       '<div class="menu-item add-it" data-cwd="switch"><span class="mi-ic">📁</span><div class="mi-main"><div class="mi-t">打开已有文件夹</div><div class="mi-d">选一个文件夹作当前项目（可在对话框里「新建文件夹」）</div></div></div>' +
       '<div class="menu-item add-it" data-cwd="new"><span class="mi-ic">🚀</span><div class="mi-main"><div class="mi-t">新建项目</div><div class="mi-d">建一个新项目（可全自动开发 / 二次开发）</div></div></div>';
     if (recents.length) html += '<div class="ac-hd">最近项目</div>' + recents.map((p) => '<div class="menu-item" data-recent="' + escapeHtml(p.path) + '"><span class="mi-ic">📂</span><div class="mi-main"><div class="mi-t">' + escapeHtml(p.name || p.path.split("/").pop()) + '</div></div></div>').join("");
-    openMenu(anchor, html, true);
+    openMenu(anchor, html, above !== false); // 顶栏在最上面，传 above=false 让菜单往下弹
+    const gn = el('[data-cwd="general"]', menu); if (gn) gn.addEventListener("click", () => { closeMenu(); enterGeneral(); });
     const sw = el('[data-cwd="switch"]', menu); if (sw) sw.addEventListener("click", async () => { closeMenu(); const r = await api.selectFolder(); if (r) onProjectSwitched(r); });
     const nw = el('[data-cwd="new"]', menu); if (nw) nw.addEventListener("click", () => { closeMenu(); openAutodevWizard(); });
     menu.querySelectorAll("[data-recent]").forEach((it) => it.addEventListener("click", async () => { closeMenu(); const r = await api.openProject(it.dataset.recent); if (r) onProjectSwitched(r); }));
+  }
+  // 切到「普通对话」通用桶：无项目的普通聊天，显示通用桶自己的会话。
+  async function enterGeneral() {
+    const r = await api.enterGeneral(); if (!r) return;
+    state.general = true; state.cwd = r.cwd; state.projectName = ""; state.activeConv = null;
+    if (r.model) state.model = r.model;
+    state.goal = (await api.getGoal()) || "";
+    try { const mm = await api.listModels(); state.models = mm.models || []; if (mm.current) state.model = mm.current; } catch (e) { console.warn("agent-ui", e); }
+    updateHero(); renderProjects(); paintComposerMeta(); goHome(); refreshConvs(); renderTopbar(); adBar();
   }
 
   /* ── 输入框自动补全：/ 技能 与 @ 文件（仿 Claude Code / Codex）── */
@@ -505,11 +582,14 @@
     ic.review = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9 11l3 3 8-8"/><path d="M20 12v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h9"/></svg>';
     ic.media = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>';
     ic.autodev = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 2c2.5 2.5 4 5.5 4 9a4 4 0 0 1-8 0c0-3.5 1.5-6.5 4-9z"/><path d="M9 19h6M10 22h4"/></svg>';
+    ic.chat = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M21 11.5a8.38 8.38 0 0 1-8.5 8.5 8.5 8.5 0 0 1-3.8-.9L3 21l1.9-5.7A8.38 8.38 0 0 1 4 11.5 8.5 8.5 0 0 1 12.5 3 8.38 8.38 0 0 1 21 11.5z"/></svg>';
+    // 工作区/自动化入口统一收在这：普通对话 / 切换文件夹 / 全自动开发，都在 ＋ 里，界面别处不再重复。
     const items = [
+      ["general", ic.chat, "普通对话", "无项目的普通聊天（切回通用工作区，写文件落 ~/Mofan）"],
+      ["folder", ic.folder, "切换项目文件夹", "选择 Agent 的工作目录（也可新建）"],
       ["autodev", ic.autodev, "全自动开发（继续 / 开始）", "接上本项目没跑完的自动开发；没有进度就开一个新的"],
       ["media", ic.media, "附加图片 / 视频", "让模型直接看图、或读整段视频（需模型支持，如 MiMo）"],
       ["mention", ic.file, "引用文件 / 文件夹", "把内容直接带进对话"],
-      ["folder", ic.folder, "切换项目文件夹", "选择 Agent 的工作目录"],
       ["goal", ic.goal, "目标", "设置 Agent 将持续努力实现的目标"],
       ["plan", ic.plan, "计划模式", "只读研究并给出计划，不改动"],
       ["review", ic.review, "审查当前改动", "让审查模型读工作区 diff、列出必须修的问题"],
@@ -535,6 +615,7 @@
       });
       document.body.appendChild(fi); fi.click();
     });
+    el('[data-act="general"]', menu).addEventListener("click", () => { closeMenu(); enterGeneral(); });
     el('[data-act="autodev"]', menu).addEventListener("click", () => { closeMenu(); adResumeOrStart(); });
     el('[data-act="mention"]', menu).addEventListener("click", () => { closeMenu(); insertAtCursor(inst, "@"); });
     el('[data-act="folder"]', menu).addEventListener("click", () => { closeMenu(); api.selectFolder().then(onProjectSwitched); });
@@ -699,7 +780,9 @@
   async function adDetectResumable() {
     if (state.autodev) return; // 已有活动/暂停的自动开发，不重复挂
     const readDoc = async (p) => { try { const r = await api.readProjectFile(p); return (r && r.ok && r.content) ? r.content : null; } catch (e) { return null; } };
-    const hang = (stage, extra, notice) => { state.autodev = Object.assign({ stage, iter: 0, spec: "", name: state.projectName, dir: state.cwd, convId: null, paused: true, retry: 0, resumed: true }, extra); adSave(); adBar(); addNotice(notice, true); };
+    // 竞态防护：检测过程里有 await，期间可能刚启动了一个自动开发（wizard 设了 state.autodev+adSave）。
+    // 若已存在活动的自动开发，绝不覆盖它（否则会把「正在跑」错标成「已暂停」）。
+    const hang = (stage, extra, notice) => { if (state.autodev) return; state.autodev = Object.assign({ stage, iter: 0, spec: "", name: state.projectName, dir: state.cwd, convId: null, paused: true, retry: 0, resumed: true }, extra); adSave(); adBar(); addNotice(notice, true); };
     // ① 逐项实现：docs/开发计划.md 还有未勾选项 → 从阶段4恢复（全勾完 = 完工，不提示）。
     const planC = await readDoc("docs/开发计划.md");
     if (planC) {
@@ -721,6 +804,7 @@
     // ③ 更早期（需求书都还没写好）：靠 localStorage 存档恢复。
     let saved = null;
     try { saved = JSON.parse(localStorage.getItem("autodev") || "null"); } catch (e) {}
+    if (state.autodev) return; // 竞态防护：await 期间刚启动了自动开发就别覆盖成「已暂停」
     if (saved && saved.cwd === state.cwd && typeof saved.stage === "number" && saved.stage < 2) {
       state.autodev = Object.assign(saved, { paused: true, convId: null, retry: 0 }); // convId 置空 → 点「继续」是前台跑、看得见输出
       adBar(); addNotice("检测到「" + state.projectName + "」有未完成的全自动开发（阶段 " + (saved.stage + 1) + "/5 " + adStageLabel(saved) + "），已暂停待命。点上方横幅的「继续」接着跑。", true);
@@ -938,7 +1022,6 @@
     const frag = document.createElement("div");
     frag.innerHTML = '<h1 class="hero" id="hero">有什么可以帮你？</h1><div class="composer-wrap" id="homeComposer"></div>' +
       '<div class="sugs" id="homeSugs">' +
-      '<button class="sug sug-ad" data-ad="1"><span class="sug-i">🚀</span><span>全自动开发一个项目</span></button>' +
       '<button class="sug" data-p="看看这个项目的结构，简单讲讲每个部分是干什么的"><span class="sug-i">📂</span><span>看看项目结构</span></button>' +
       '<button class="sug" data-p="帮我找出并修复代码里的一个 bug"><span class="sug-i">🐞</span><span>帮我修一个 bug</span></button>' +
       '<button class="sug" data-p="帮我写一个小工具脚本"><span class="sug-i">🛠️</span><span>写一个小工具</span></button>' +
@@ -1012,6 +1095,14 @@
   function setBot(t) { const md = ensureBot(); md.dataset.raw = t; paint(md); }
   function botStatic(t) { state.curMd = null; thread.appendChild(buildBotTurn(t)); }
   function addNotice(t, err) { const n = document.createElement("div"); n.className = "notice" + (err ? " err" : ""); n.textContent = t; thread.appendChild(n); scrollDown(); }
+  // 轻量吐司：一次性确认（切模型/推理级别等）用它，浮层显示后自动消失、不进对话流——避免在主页把居中的输入框往上顶。
+  let toastEl = null, toastTimer = null;
+  function toast(t, err) {
+    if (!toastEl) { toastEl = document.createElement("div"); document.body.appendChild(toastEl); }
+    toastEl.className = "toast show" + (err ? " err" : ""); toastEl.textContent = t;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { if (toastEl) toastEl.className = "toast"; }, 2600);
+  }
   // 每轮回复完成后的页脚：时间点 · 耗时 · 本轮 tokens（对标参考图「9m 53s · 2.9k令牌」）。
   const fmtDur = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); if (s < 60) return s + "s"; return Math.floor(s / 60) + "m " + (s % 60) + "s"; };
   const fmtTok = (n) => { n = n || 0; return n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n); };
@@ -1504,6 +1595,7 @@
 
   async function onProjectSwitched(r) {
     if (!r) return;
+    state.general = false; // 进入某个项目 = 退出普通对话
     state.cwd = r.cwd; state.projects = r.projects || state.projects;
     if (r.model) state.model = r.model; // 切项目要更新显示的模型（否则界面还显示上个项目的模型，看着像"串"）
     // 项目名优先用「存储的显示名」（和侧栏一致），没有再退回文件夹名——否则重命名过的项目会出现「侧栏名≠顶部名」。
@@ -1526,7 +1618,9 @@
     let html = "";
     if (inChat && convTitle) html += '<span class="tb-title" title="' + escapeHtml(convTitle) + '">' + escapeHtml(convTitle) + '</span><span class="tb-sep"></span>';
     if (inChat && conv && conv.updatedAt) html += '<span class="tb-time" title="最近更新">' + escapeHtml(fmtDay(new Date(conv.updatedAt).getTime())) + '</span>';
-    html += '<span class="tb-chip proj">' + FOLDER_SVG + "<span>" + escapeHtml(state.projectName || "未选择项目") + "</span></span>";
+    const wsIcon = state.general ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21 11.5a8.38 8.38 0 0 1-8.5 8.5 8.5 8.5 0 0 1-3.8-.9L3 21l1.9-5.7A8.38 8.38 0 0 1 4 11.5 8.5 8.5 0 0 1 12.5 3 8.38 8.38 0 0 1 21 11.5z"/></svg>' : FOLDER_SVG;
+    // 工作区芯片：纯标签，显示当前在哪（普通对话 / 项目名）。切换工作区统一走输入框的 ＋ 菜单，这里不再重复放按钮。
+    html += '<span class="tb-chip proj">' + wsIcon + "<span>" + escapeHtml(state.general ? "普通对话" : (state.projectName || "未选择项目")) + "</span></span>";
     if (state.goal) html += '<button class="tb-chip goal" title="' + escapeHtml(state.goal) + '">' + TARGET_SVG + "<span>目标</span></button>";
     box.innerHTML = html;
     const g = el(".tb-chip.goal", box); if (g) g.addEventListener("click", openGoalModal);
@@ -1541,9 +1635,13 @@
   function updateHero() { $("hero").textContent = state.projectName ? "我们应该在 " + state.projectName + " 中做些什么？" : "有什么可以帮你？"; }
   function renderProjects() {
     const box = $("projectList");
-    if (!state.projects || !state.projects.length) { box.innerHTML = '<div class="empty">选择一个文件夹开始</div>'; return; }
     box.innerHTML = "";
-    for (const p of state.projects) {
+    // 「普通对话」永远是第一个工作区（无项目的普通聊天），点它切回通用桶。
+    { const g = document.createElement("div"); g.className = "p-item general-item" + (state.general ? " on" : "");
+      g.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 11.5a8.38 8.38 0 0 1-8.5 8.5 8.5 8.5 0 0 1-3.8-.9L3 21l1.9-5.7A8.38 8.38 0 0 1 4 11.5 8.5 8.5 0 0 1 12.5 3 8.38 8.38 0 0 1 21 11.5z"/></svg><span>普通对话</span>';
+      g.addEventListener("click", () => { if (!state.general) enterGeneral(); });
+      box.appendChild(g); }
+    for (const p of state.projects || []) {
       const b = document.createElement("div"); b.className = "p-item" + (p.path === state.cwd ? " on" : ""); b.title = p.path;
       if (state.renamingProj === p.path) {
         // 内联重命名（与对话行为一致：回车保存 / Esc 取消 / 失焦保存）
@@ -2865,9 +2963,10 @@
       state.settings = info.settings || {}; state.apiKeySet = !!info.apiKeySet; state.permMode = state.settings.permMode || "default";
       state.modelMode = state.settings.modelMode || "single";
       applyTheme(); applyFonts();
-      state.projects = info.projects || []; state.projectName = state.cwd && state.cwd !== "" ? "" : "";
-      // 若 lastCwd 是某个项目，显示项目名
-      const known = state.projects.find((p) => p.path === state.cwd);
+      state.general = info.general !== false; // 后端默认进「普通对话」；只有真进了项目才 false
+      state.projects = info.projects || [];
+      // 普通对话模式无项目名；否则若 cwd 是某个项目，显示项目名
+      const known = state.general ? null : state.projects.find((p) => p.path === state.cwd);
       state.projectName = known ? known.name : "";
       state.goal = info.goal || "";
       { const am = document.getElementById("acctModel"); if (am) am.textContent = state.model; }

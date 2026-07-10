@@ -21,6 +21,8 @@ export interface Config {
   systemPrompt?: string;
   /** 多模型配置（Stage 2），存在时启用智能路由。 */
   modelsConfig?: ModelsConfig;
+  /** 推理级别（OpenAI 兼容 reasoning_effort）："low" | "medium" | "high"；空/缺省 = 不指定，用模型默认。 */
+  reasoningEffort?: string;
 }
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:8888/v1";

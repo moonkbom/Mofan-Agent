@@ -563,22 +563,31 @@
   .continue-btn { font-size: 13px; color: var(--text); background: var(--composer); border: 1px solid var(--border2); border-radius: 999px; padding: 6px 18px; }
   .continue-btn:hover { background: var(--hover); border-color: var(--link); }
   .notice.err { color: var(--red); }
+  /* 轻量吐司：切模型/推理级别等一次性确认，浮层显示 2.6s 自动消失，不进对话流、不顶输入框 */
+  .toast { position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%) translateY(8px); z-index: 95; background: var(--panel); color: var(--text); border: 1px solid var(--border2); border-radius: 999px; padding: 8px 18px; font-size: 13px; box-shadow: 0 8px 30px rgba(0,0,0,.32); opacity: 0; pointer-events: none; transition: opacity .18s ease, transform .18s ease; max-width: 80vw; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .toast.err { border-color: var(--red); color: var(--red); }
 
   /* ═══════════ 输入区 ═══════════ */
   .composer-wrap { width: 100%; }
-  #dockComposer { flex-shrink: 0; padding: 6px 24px 18px; }
+  #dockComposer { flex-shrink: 0; padding: 4px 24px 12px; }
   .c-inner { max-width: 720px; margin: 0 auto; }
-  .composer { background: var(--composer); border: 1px solid var(--border2); border-radius: 26px; padding: 6px 8px 8px; transition: border-color .15s; }
+  .composer { background: var(--composer); border: 1px solid var(--border2); border-radius: 18px; padding: 2px 5px 4px; transition: border-color .15s; }
   .composer:focus-within { border-color: rgba(217,119,87,.55); box-shadow: 0 0 0 3px rgba(217,119,87,.1); }
-  textarea.ta { width: 100%; resize: none; border: 0; outline: 0; background: transparent; color: var(--text); line-height: 1.5; max-height: 220px; padding: 10px 12px 6px; }
+  textarea.ta { width: 100%; resize: none; border: 0; outline: 0; background: transparent; color: var(--text); line-height: 1.45; max-height: 180px; padding: 7px 10px 3px; }
   textarea.ta::placeholder { color: var(--dim); }
-  .c-bar { display: flex; align-items: center; gap: 6px; padding: 0 4px; }
-  .c-round { width: 32px; height: 32px; border-radius: 50%; display: flex; align-items: center; justify-content: center; color: var(--muted); border: 1px solid var(--border2); }
+  .c-bar { display: flex; align-items: center; gap: 5px; padding: 0 2px; }
+  .c-round { width: 28px; height: 28px; border-radius: 50%; display: flex; align-items: center; justify-content: center; color: var(--muted); border: 1px solid var(--border2); }
   .c-round:hover { background: var(--hover); color: var(--text); }
-  .c-round svg { width: 17px; height: 17px; }
-  .c-pill { display: flex; align-items: center; gap: 6px; padding: 6px 11px; border-radius: 999px; font-size: 13px; color: var(--muted); white-space: nowrap; flex-shrink: 0; }
+  .c-round svg { width: 15px; height: 15px; }
+  /* 麦克风：录音中=红色脉动圈；转写中=旋转等待 */
+  .c-round.mic.rec { color: #fff; background: var(--red); border-color: var(--red); animation: micPulse 1.1s ease-in-out infinite; }
+  .c-round.mic.busy { color: var(--faint); pointer-events: none; }
+  .c-round.mic.busy svg { animation: rot 1s linear infinite; }
+  @keyframes micPulse { 0%,100% { box-shadow: 0 0 0 0 rgba(224,119,106,.5); } 50% { box-shadow: 0 0 0 5px rgba(224,119,106,0); } }
+  .c-pill { display: flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 999px; font-size: 12.5px; color: var(--muted); white-space: nowrap; flex-shrink: 0; }
   .c-pill:hover { background: var(--hover); color: var(--text); }
-  .c-pill svg { width: 14px; height: 14px; }
+  .c-pill svg { width: 13px; height: 13px; }
   .c-pill.warn { color: var(--amber); }
   .c-pill.opt { color: var(--link); }
   .c-pill.opt:hover { background: rgba(217,119,87,.14); color: #e6926f; }
@@ -586,16 +595,16 @@
   .c-pill.opt.busy svg { animation: rot 1s linear infinite; }
   .c-spacer { flex: 1; }
   /* 窄窗口（如开工作面板）时胶囊绝不内部换行：其余定宽，只让模型名省略号收缩 */
-  .c-model { display: flex; align-items: center; gap: 5px; padding: 6px 10px; border-radius: 999px; font-size: 13px; color: var(--muted); white-space: nowrap; min-width: 0; }
+  .c-model { display: flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 999px; font-size: 12.5px; color: var(--muted); white-space: nowrap; min-width: 0; }
   .c-model:hover { background: var(--hover); color: var(--text); }
   .c-model > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; }
   .c-model .mtag { color: var(--faint); font-size: 12px; flex-shrink: 0; }
   .c-model svg { width: 13px; height: 13px; opacity: .7; flex-shrink: 0; }
-  .send { width: 34px; height: 34px; border-radius: 50%; background: var(--link); color: #fff; display: flex; align-items: center; justify-content: center; transition: .12s; flex-shrink: 0; }
+  .send { width: 30px; height: 30px; border-radius: 50%; background: var(--link); color: #fff; display: flex; align-items: center; justify-content: center; transition: .12s; flex-shrink: 0; }
   .send:hover:not(:disabled) { background: #e6926f; } .send:disabled { background: #46443f; color: #8f8b81; cursor: default; }
-  .send svg { width: 17px; height: 17px; }
-  .ctx-row { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 6px 2px; }
-  .ctx-chip { display: flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 8px; background: rgba(255,255,255,.05); font-size: 12.5px; color: var(--muted); border: none; font-family: inherit; }
+  .send svg { width: 16px; height: 16px; }
+  .ctx-row { display: flex; flex-wrap: wrap; gap: 5px; padding: 5px 4px 1px; }
+  .ctx-chip { display: flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 7px; background: rgba(255,255,255,.05); font-size: 12px; color: var(--muted); border: none; font-family: inherit; }
   .ctx-chip svg { width: 13px; height: 13px; opacity: .7; }
   button.cwd-chip { cursor: pointer; transition: background .12s, color .12s; }
   button.cwd-chip:hover { background: rgba(255,255,255,.1); color: var(--text); }
@@ -618,7 +627,7 @@
   .u-atts { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; margin-top: 6px; }
   .u-att { font-size: 11.5px; color: var(--muted); background: var(--surface); border-radius: 8px; padding: 4px 10px; display: inline-flex; align-items: center; gap: 6px; }
   .u-att svg { width: 12px; height: 12px; opacity: .7; }
-  .hint { text-align: center; font-size: 11px; color: var(--dim); margin-top: 8px; }
+  .hint { text-align: center; font-size: 11px; color: var(--dim); margin-top: 5px; }
 
   /* 弹出菜单 */
   .menu { position: fixed; z-index: 60; background: #302f2c; border: 1px solid var(--border2); border-radius: 12px; padding: 6px; min-width: 220px; box-shadow: 0 12px 40px rgba(0,0,0,.5); display: none; }
@@ -634,6 +643,13 @@
   .menu-sep { height: 1px; background: var(--border); margin: 5px 8px; }
   .menu-item .mi-t .wi { width: 13px; height: 13px; color: var(--amber); }
   .menu-item .mi-d { font-size: 12px; color: var(--faint); margin-top: 1px; }
+  .menu .rseg { display: flex; gap: 4px; padding: 0 10px 6px; }
+  .menu .rseg button { flex: 1; font-size: 12px; padding: 5px 0; border-radius: 7px; background: var(--hover); color: var(--muted); transition: background .12s, color .12s; }
+  .menu .rseg button:hover { color: var(--text); }
+  .menu .rseg button.on { background: var(--accent); color: #fff; font-weight: 600; }
+  .menu-item .mi-switch { margin-left: auto; align-self: center; flex-shrink: 0; font-size: 11px; font-weight: 700; padding: 2px 9px; border-radius: 999px; letter-spacing: 1px; }
+  .menu-item .mi-switch.on { color: #fff; background: var(--accent); }
+  .menu-item .mi-switch.off { color: var(--faint); background: var(--hover); }
   .menu-item .mi-check { width: 16px; color: var(--link); flex-shrink: 0; text-align: center; opacity: 0; }
   .menu-item.sel .mi-check { opacity: 1; }
   .menu-item.hot { background: var(--hover); } .menu-item.ac-it .mi-check { opacity: .55; color: var(--faint); }
@@ -790,7 +806,6 @@
       <h1 class="hero" id="hero">有什么可以帮你？</h1>
       <div class="composer-wrap" id="homeComposer"></div>
       <div class="sugs" id="homeSugs">
-        <button class="sug sug-ad" data-ad="1"><span class="sug-i">🚀</span><span>全自动开发一个项目</span></button>
         <button class="sug" data-p="看看这个项目的结构，简单讲讲每个部分是干什么的"><span class="sug-i">📂</span><span>看看项目结构</span></button>
         <button class="sug" data-p="帮我找出并修复代码里的一个 bug"><span class="sug-i">🐞</span><span>帮我修一个 bug</span></button>
         <button class="sug" data-p="帮我写一个小工具脚本"><span class="sug-i">🛠️</span><span>写一个小工具</span></button>
@@ -858,6 +873,7 @@
         <button class="c-pill opt" title="把大白话优化成结构化提示词"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l1.6 4.4L18 8l-4.4 1.6L12 14l-1.6-4.4L6 8l4.4-1.6L12 2zM19 13l.8 2.2L22 16l-2.2.8L19 19l-.8-2.2L16 16l2.2-.8L19 13zM5 14l.8 2.2L8 17l-2.2.8L5 20l-.8-2.2L2 17l2.2-.8L5 14z"/></svg><span class="opt-label">优化</span></button>
         <div class="c-spacer"></div>
         <button class="c-model"></button>
+        <button class="c-round mic" title="语音输入（说话转文字）"><svg class="i-mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/></svg></button>
         <button class="send" disabled title="发送"><svg class="i-send" viewBox="0 0 24 24" fill="currentColor"><path d="M12 4l7 7-1.4 1.4L13 7.8V20h-2V7.8l-4.6 4.6L5 11l7-7z"/></svg><svg class="i-stop" viewBox="0 0 24 24" fill="currentColor" style="display:none"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
       </div>
       <div class="ctx-row" style="display:none"></div>

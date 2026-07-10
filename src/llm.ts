@@ -155,6 +155,7 @@ export class LLM {
   private readonly externalAdapter?: ModelAdapter;
   private lastUsage_: LLMUsage | null = null;
   private streamUsageOk = true; // 服务器若不认识 stream_options 则永久关闭，避免反复失败重试
+  private reasoningOk = true; // 服务器若不认识 reasoning_effort 则永久关闭，避免反复失败重试
 
   constructor(private readonly config: Config, adapter?: ModelAdapter) {
     this.baseUrl = config.baseUrl.replace(/\/+$/, "");
@@ -195,7 +196,17 @@ export class LLM {
     }
     const body = this.buildBody(contents, declarations, systemInstruction, false);
     logger.debug(`请求模型 ${this.config.model}，contents=${contents.length} 段，工具=${declarations.length}`);
-    const res = await withRetry(() => this.post(body, signal), "生成");
+    let res: Response;
+    try {
+      res = await withRetry(() => this.post(body, signal), "生成");
+    } catch (err) {
+      // 服务器不认识 reasoning_effort：去掉重试一次并记住不再带。
+      const msg = String((err as Error)?.message ?? "");
+      if (body.reasoning_effort && /reasoning_effort|reasoning|effort/i.test(msg)) {
+        this.reasoningOk = false; delete body.reasoning_effort;
+        res = await withRetry(() => this.post(body, signal), "生成");
+      } else throw err;
+    }
     const json = (await res.json()) as {
       choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
       usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
@@ -249,6 +260,10 @@ export class LLM {
     };
     // 流式请求让服务器在最后一个块带回真实 token 用量（OpenAI 兼容协议）。
     if (stream && this.streamUsageOk) body.stream_options = { include_usage: true };
+    // 推理级别（OpenAI 兼容 reasoning_effort）：设了就带上，让模型按需深浅思考；服务器不认会在 post 失败后自动去掉。
+    if (this.reasoningOk && /^(minimal|low|medium|high)$/.test(this.config.reasoningEffort || "")) {
+      body.reasoning_effort = this.config.reasoningEffort;
+    }
     if (declarations.length > 0) {
       body.tools = declarations.map((d) => ({
         type: "function",
@@ -379,11 +394,12 @@ export class LLM {
     try {
       res = await withRetry(() => this.post(body, controller.signal), "流式生成");
     } catch (err) {
-      // 个别服务器不认识 stream_options：去掉重试一次，并记住以后不再带（token 用量退化为不可用）。
+      // 个别服务器不认识 stream_options / reasoning_effort：去掉重试一次，并记住以后不再带。
       const msg = String((err as Error)?.message ?? "");
-      if (body.stream_options && /stream_options/i.test(msg)) {
-        this.streamUsageOk = false;
-        delete body.stream_options;
+      let dropped = false;
+      if (body.stream_options && /stream_options/i.test(msg)) { this.streamUsageOk = false; delete body.stream_options; dropped = true; }
+      if (body.reasoning_effort && /reasoning_effort|reasoning|effort/i.test(msg)) { this.reasoningOk = false; delete body.reasoning_effort; dropped = true; }
+      if (dropped) {
         try {
           res = await withRetry(() => this.post(body, controller.signal), "流式生成");
         } catch (err2) {

@@ -51,7 +51,8 @@ function saveStore() {
 }
 const store = loadStore();
 store.recentProjects = Array.isArray(store.recentProjects) ? store.recentProjects : [];
-store.settings = Object.assign({ permMode: "default", workMode: "coding", theme: "iceblue", model: "", customInstructions: "", persona: {}, confineWrites: true, contextBudget: 300000, maxLoops: 200, baseUrl: "", apiKey: "", contextWindow: 0, verifyLoop: true, computerUse: false, computerControl: false, sandboxCmd: true, perProjectMemory: false, autoPlan: true, apiPolishUi: false }, store.settings);
+store.reasoningByModel = store.reasoningByModel && typeof store.reasoningByModel === "object" ? store.reasoningByModel : {}; // 推理级别按模型各记一份
+store.settings = Object.assign({ permMode: "default", workMode: "coding", theme: "iceblue", model: "", customInstructions: "", persona: {}, confineWrites: true, contextBudget: 300000, maxLoops: 200, baseUrl: "", apiKey: "", contextWindow: 0, verifyLoop: true, computerUse: false, computerControl: false, sandboxCmd: true, perProjectMemory: false, autoPlan: true, apiPolishUi: false, reasoningEffort: "" }, store.settings);
 // 一次性迁移：把默认主题切到「冰蓝白」（老用户已存过 theme，故显式迁移一次；之后用户可自由改）。
 if (!store.settings.themeMigratedIceblue) { store.settings.theme = "iceblue"; store.settings.themeMigratedIceblue = true; saveStore(); }
 store.connProfiles = Array.isArray(store.connProfiles) ? store.connProfiles : []; // 保存的连接（本地/API 一键切换）
@@ -76,6 +77,7 @@ store.runCmds = store.runCmds && typeof store.runCmds === "object" ? store.runCm
 store.scheduled = Array.isArray(store.scheduled) ? store.scheduled : []; // 定时任务
 let permMode = store.settings.permMode || "default"; // default | autoedit | full
 function recordProject(dir) {
+  if (dir === GENERAL_DIR) return; // 通用目录不算「项目」，不进最近项目列表
   const prev = store.recentProjects.find((p) => p.path === dir);
   // 用户自定义过的显示名（customName）在重新打开时保留，不被目录名覆盖
   const name = (prev && prev.customName) || path.basename(dir) || dir;
@@ -133,7 +135,7 @@ function effectiveConfig(base, cwd) {
   const model = (pc && pc.model) || store.settings.model || base.model;
   const baseUrl = (((pc && pc.baseUrl) || store.settings.baseUrl) || "").trim() || base.baseUrl;
   const apiKey = pc ? (pc.apiKeyEnc ? decKey(pc.apiKeyEnc) : "") : (storedApiKey() || base.apiKey);
-  return Object.assign({}, base, { model, baseUrl, apiKey });
+  return Object.assign({}, base, { model, baseUrl, apiKey, reasoningEffort: (store.reasoningByModel && store.reasoningByModel[model]) || "" });
 }
 // 把当前活跃连接快照到「本项目专属连接」——用户在某项目里换了模型，就记成这个项目的。
 function snapshotProjectConn(cwd) {
@@ -204,7 +206,11 @@ function sandboxProfileFor(c, cwd) {
 }
 
 let win = null;
-let currentCwd = store.settings.lastCwd || app.getPath("home");
+// 「普通对话」通用工作目录：无项目时的默认落脚点（普通对话里让它写文件/建东西都落这，写入受限在此，安全好找）。
+const GENERAL_DIR = path.join(app.getPath("home"), "Mofan");
+try { fs.mkdirSync(GENERAL_DIR, { recursive: true }); } catch (e) { logErr("generalDir", e); }
+// 启动默认进「普通对话」——不再自动进上次的项目（对齐 Codex：无项目=普通聊天，要做项目再进项目）。
+let currentCwd = GENERAL_DIR;
 let sess = null; // { agent, planner, config, ..., checkpoints }
 let currentSessionId = null;
 // 多任务并行：每个对话至多一个运行。runs: convId → { sess, abort }。
@@ -699,7 +705,18 @@ ipcMain.handle("get-info", async () => {
     cwd: currentCwd, model: s.config.model, baseUrl: s.config.baseUrl,
     settings: safeSettings, apiKeySet: !!(store.settings.apiKeyEnc || (store.settings.apiKey || "").trim()),
     projects: store.recentProjects, goal: store.goals[currentCwd] || "",
+    general: currentCwd === GENERAL_DIR, generalDir: GENERAL_DIR,
   };
+});
+
+// 切到「普通对话」通用桶：无项目模式，会话独立存在通用目录下，不影响任何项目。
+ipcMain.handle("enter-general", async () => {
+  currentCwd = GENERAL_DIR;
+  try { fs.mkdirSync(GENERAL_DIR, { recursive: true }); } catch (e) { logErr("generalDir", e); }
+  applyProjectConn(GENERAL_DIR); // 通用桶也有自己的连接/模型记忆，和项目一样互不串
+  store.settings.lastCwd = GENERAL_DIR; saveStore();
+  sess = await buildSession(GENERAL_DIR);
+  return { cwd: GENERAL_DIR, model: sess.config.model, projects: store.recentProjects, general: true };
 });
 
 ipcMain.handle("select-folder", async () => {
@@ -1416,14 +1433,26 @@ ipcMain.handle("switch-conn-profile", async (_e, id) => {
   sess = await buildSession(currentCwd);
   // 测试连接
   const base = (sess.config.baseUrl || "").replace(/\/$/, "");
+  const isLocal = /127\.0\.0\.1|localhost|0\.0\.0\.0/.test(base);
   let connected = false, modelCount = 0;
   try {
     const headers = {}; if (sess.config.apiKey) headers.authorization = "Bearer " + sess.config.apiKey;
     const ctrl = new AbortController(); const to = setTimeout(() => ctrl.abort(), 4000);
     const r = await fetch(base + "/models", { headers, signal: ctrl.signal }); clearTimeout(to);
-    if (r.ok) { connected = true; const j = await r.json(); modelCount = ((j.data || j.models || []) || []).length; }
+    if (r.ok) {
+      connected = true; const j = await r.json();
+      const list = ((j.data || j.models || []) || []).map((m) => (m && (m.id || m.name)) || "").filter(Boolean);
+      modelCount = list.length;
+      // 本地连接自愈：档案里存的模型服务器根本没有（如 omlx 存了 mimo-v2.5-pro 但本地跑的是别的）→ 用服务器真实模型并回写档案，
+      // 避免一直显示错的模型名、也避免用不存在的模型名发请求。只对本地做（本地 /models 可靠反映实际加载的模型）。
+      if (isLocal && list.length && (!store.settings.model || !list.includes(store.settings.model))) {
+        store.settings.model = list[0]; if (p) p.model = list[0];
+        snapshotProjectConn(currentCwd); saveStore();
+        sess = await buildSession(currentCwd);
+      }
+    }
   } catch (e2) { logErr("main", e2); }
-  return { ok: true, connected, modelCount, baseUrl: sess.config.baseUrl, model: sess.config.model };
+  return { ok: true, connected, modelCount, baseUrl: sess.config.baseUrl, model: sess.config.model, profiles: profilesForUi() };
 });
 
 // ── 双模型（本地主力 + API 审查/接手）─────────────────────────
@@ -1575,15 +1604,20 @@ async function runReview(reviewer, userReq, diff, blueprint) {
     return { pass, text };
   } catch (e) { logErr("review", e); return { pass: true, skipped: true, text: String((e && e.message) || e) }; }
 }
-ipcMain.handle("get-model-mode", () => ({
-  mode: store.settings.modelMode || "single",
-  reviewerProfile: store.settings.reviewerProfile || "",
-  reviewCycles: store.settings.reviewCycles || 2,
-  autoEscalate: store.settings.autoEscalate !== false,
-  autoPlan: store.settings.autoPlan !== false,
-  apiPolishUi: !!store.settings.apiPolishUi,
-  profiles: profilesForUi(),
-}));
+ipcMain.handle("get-model-mode", () => {
+  const curModel = sess ? sess.config.model : (store.settings.model || "");
+  return {
+    mode: store.settings.modelMode || "single",
+    reviewerProfile: store.settings.reviewerProfile || "",
+    reviewCycles: store.settings.reviewCycles || 2,
+    autoEscalate: store.settings.autoEscalate !== false,
+    autoPlan: store.settings.autoPlan !== false,
+    apiPolishUi: !!store.settings.apiPolishUi,
+    profiles: profilesForUi(),
+    reasoningEffort: (store.reasoningByModel && store.reasoningByModel[curModel]) || "", // 当前模型自己的推理级别
+    reasoningModel: curModel,
+  };
+});
 ipcMain.handle("set-model-mode", (_e, patch) => {
   if (patch && "mode" in patch) store.settings.modelMode = patch.mode === "auto" ? "auto" : "single";
   if (patch && "reviewerProfile" in patch) store.settings.reviewerProfile = String(patch.reviewerProfile || "");
@@ -1593,6 +1627,38 @@ ipcMain.handle("set-model-mode", (_e, patch) => {
   if (patch && "apiPolishUi" in patch) store.settings.apiPolishUi = !!patch.apiPolishUi;
   saveStore();
   return { ok: true, mode: store.settings.modelMode };
+});
+
+// 语音输入：把录音发到当前连接的 /audio/transcriptions（OpenAI Whisper 兼容）转成文字。
+// 转写模型名可在设置里改（transcribeModel，默认 whisper-1）；地址/密钥用当前连接。服务不支持时给清晰报错。
+ipcMain.handle("transcribe-audio", async (_e, payload) => {
+  try {
+    const c = await loadCore();
+    const cfg = effectiveConfig(c.config.loadConfig(), currentCwd);
+    const base = (cfg.baseUrl || "").replace(/\/+$/, "");
+    if (!base) return { ok: false, error: "还没配置模型服务地址（去 设置 → 连接）" };
+    const b64 = String((payload && payload.base64) || "");
+    if (!b64) return { ok: false, error: "没有录到音频" };
+    const buf = Buffer.from(b64, "base64");
+    const mime = (payload && payload.mime) || "audio/webm";
+    const ext = /wav/.test(mime) ? "wav" : /mp4|m4a/.test(mime) ? "m4a" : /mpeg|mp3/.test(mime) ? "mp3" : "webm";
+    const form = new FormData();
+    form.append("file", new Blob([buf], { type: mime }), "audio." + ext);
+    form.append("model", store.settings.transcribeModel || "whisper-1");
+    const headers = {};
+    if (cfg.apiKey) headers.Authorization = "Bearer " + cfg.apiKey;
+    const ctrl = new AbortController(); const to = setTimeout(() => ctrl.abort(), 60000);
+    let res;
+    try { res = await fetch(base + "/audio/transcriptions", { method: "POST", headers, body: form, signal: ctrl.signal }); }
+    finally { clearTimeout(to); }
+    if (!res.ok) {
+      const t = await res.text().catch(() => "");
+      const hint = res.status === 404 ? "（当前模型服务不支持语音转写，可在 设置 里配一个支持 Whisper 的服务）" : "";
+      return { ok: false, error: "转写服务返回 " + res.status + hint + (t ? "：" + t.slice(0, 160) : "") };
+    }
+    const j = await res.json().catch(() => ({}));
+    return { ok: true, text: String(j.text || "").trim() };
+  } catch (e) { logErr("transcribe", e); return { ok: false, error: String((e && e.message) || e) }; }
 });
 
 // ── 全自动开发（autodev）：模板 / 需求访谈出题 / 一键建项目 ─────
@@ -1650,6 +1716,17 @@ ipcMain.handle("set-model", async (_e, model) => {
   store.settings.model = model; snapshotProjectConn(currentCwd); saveStore();
   sess = await buildSession(currentCwd);
   return { model: sess.config.model };
+});
+// 推理级别（reasoning_effort）：按【当前模型】各记一份（不同模型各设各的，不共用一个全局默认）。
+// 空=不指定用模型默认；low/medium/high=让模型按需深浅思考。重建会话让新 LLM 生效。
+ipcMain.handle("set-reasoning", async (_e, level) => {
+  const v = ["minimal", "low", "medium", "high"].includes(String(level)) ? String(level) : "";
+  const model = effectiveConfig(sess ? sess.config : { model: store.settings.model }, currentCwd).model;
+  store.reasoningByModel = store.reasoningByModel || {};
+  if (v) store.reasoningByModel[model] = v; else delete store.reasoningByModel[model];
+  saveStore();
+  if (!sessInUse(sess)) sess = await buildSession(currentCwd); // 有任务在跑就不动，下次会话自动带上
+  return { ok: true, level: v, model };
 });
 
 // 若消息以 /<技能名> 开头，或显式带 skill 字段，则注入对应技能的专家指令。
@@ -2268,9 +2345,15 @@ function createWindow() {
   win = new BrowserWindow({
     width: isHud ? 1440 : 1240, height: isHud ? 900 : 820, minWidth: 940, minHeight: 620,
     title: "Mofan", backgroundColor: isHud ? "#0B0F1A" : ({ iceblue: "#f6fbfd", icedark: "#0d1620", light: "#faf9f5", codex: "#0d0d0d" }[store.settings.theme] || "#262624"), // 经典界面首绘底色跟随主题，避免启动闪色
-    titleBarStyle: "hiddenInset", trafficLightPosition: { x: 18, y: 18 },
+    titleBarStyle: "hiddenInset", trafficLightPosition: { x: 18, y: 14 }, // y 居中于 40px 顶栏，和右侧图标/文字一条线（原 18 偏低）
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false },
   });
+  // 主窗口只放行麦克风（语音输入），摄像头/通知/定位等其余权限一律拒绝；内置浏览器用独立 partition，不受影响。
+  try {
+    const isMic = (p) => p === "media" || p === "audioCapture";
+    win.webContents.session.setPermissionRequestHandler((_wc, perm, cb) => cb(isMic(perm)));
+    win.webContents.session.setPermissionCheckHandler((_wc, perm) => isMic(perm));
+  } catch (e) { logErr("perm", e); }
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/i.test(url)) shell.openExternal(url);
     return { action: "deny" };
