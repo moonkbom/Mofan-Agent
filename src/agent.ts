@@ -544,6 +544,9 @@ export class Agent {
       const toolMsg: Content = { role: "user", parts: responseParts };
       contents.push(toolMsg);
       currentChars += Agent.contentChars(toolMsg);
+      // 每回合完成即提交历史（原来只在任务结束时提交）：长任务运行中的周期性存盘才能带上进行中的回合，
+      // 用户切走再切回、或中途断电，看到的都是接近实时的完整记录。
+      this.commitHistory(contents, currentChars);
 
       // 卡死探测：把本回合的工具调用归一化成一个「回合签名」，若同一签名在最近 LOOP_WINDOW
       // 个回合里出现达 LOOP_REPEAT 次，说明模型在反复做完全相同的操作（典型的无限循环，

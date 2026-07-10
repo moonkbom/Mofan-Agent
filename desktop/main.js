@@ -1815,6 +1815,30 @@ ipcMain.handle("set-model-mode", (_e, patch) => {
 
 // 语音输入：把录音发到当前连接的 /audio/transcriptions（OpenAI Whisper 兼容）转成文字。
 // 转写模型名可在设置里改（transcribeModel，默认 whisper-1）；地址/密钥用当前连接。服务不支持时给清晰报错。
+// 聊天式转写兜底：服务没有 /audio/transcriptions（如 MiMo 全模态）时，把录音作为音频消息发给当前模型逐字转写。
+// 先试 audio_url（MiMo/GLM 风格，与已支持的 video_url 同款 data URL），不行再试 input_audio（OpenAI 官方风格）。
+async function chatTranscribeFallback(base, headers, model, mime, b64) {
+  const sys = "你是语音转写引擎。把音频内容逐字转写成文本，只输出转写结果本身：不要解释、不要引号、不要任何多余内容；听不清的部分用（听不清）标注。";
+  const mk = (audioBlock) => ({ model, stream: false, messages: [{ role: "system", content: sys }, { role: "user", content: [{ type: "text", text: "请逐字转写这段音频：" }, audioBlock] }] });
+  const tryOnce = async (body) => {
+    const ctrl = new AbortController(); const to = setTimeout(() => ctrl.abort(), 60000);
+    try {
+      const r = await fetch(base + "/chat/completions", { method: "POST", headers: Object.assign({ "content-type": "application/json" }, headers), body: JSON.stringify(body), signal: ctrl.signal });
+      const t = await r.text();
+      if (!r.ok) return { ok: false, error: "HTTP " + r.status + (t ? "：" + t.slice(0, 100) : "") };
+      const j = JSON.parse(t);
+      const out = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+      const s = typeof out === "string" ? out.trim() : "";
+      return s ? { ok: true, text: s } : { ok: false, error: "空结果" };
+    } catch (e) { return { ok: false, error: String((e && e.message) || e).slice(0, 100) }; }
+    finally { clearTimeout(to); }
+  };
+  const r1 = await tryOnce(mk({ type: "audio_url", audio_url: { url: "data:" + mime + ";base64," + b64 } }));
+  if (r1.ok) return r1;
+  const fmt = /wav/.test(mime) ? "wav" : /mp4|m4a/.test(mime) ? "mp4" : /mpeg|mp3/.test(mime) ? "mp3" : "webm";
+  const r2 = await tryOnce(mk({ type: "input_audio", input_audio: { data: b64, format: fmt } }));
+  return r2.ok ? r2 : { ok: false, error: "audio_url：" + r1.error + "；input_audio：" + r2.error };
+}
 ipcMain.handle("transcribe-audio", async (_e, payload) => {
   try {
     const c = await loadCore();
@@ -1836,9 +1860,12 @@ ipcMain.handle("transcribe-audio", async (_e, payload) => {
     try { res = await fetch(base + "/audio/transcriptions", { method: "POST", headers, body: form, signal: ctrl.signal }); }
     finally { clearTimeout(to); }
     if (!res.ok) {
+      // 转写接口不可用（MiMo 等全模态服务常无此端点）→ 兜底：把录音作为音频消息直接发给当前模型逐字转写。
+      const chat = await chatTranscribeFallback(base, headers, cfg.model, mime, b64);
+      if (chat.ok) return chat;
       const t = await res.text().catch(() => "");
-      const hint = res.status === 404 ? "（当前模型服务不支持语音转写，可在 设置 里配一个支持 Whisper 的服务）" : "";
-      return { ok: false, error: "转写服务返回 " + res.status + hint + (t ? "：" + t.slice(0, 160) : "") };
+      const hint = res.status === 404 ? "（当前服务无转写接口，聊天式音频转写也没成功——模型可能不支持音频输入）" : "";
+      return { ok: false, error: "转写服务返回 " + res.status + hint + "；兜底失败：" + chat.error + (t ? "；原始：" + t.slice(0, 80) : "") };
     }
     const j = await res.json().catch(() => ({}));
     return { ok: true, text: String(j.text || "").trim() };
