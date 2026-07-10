@@ -54,7 +54,7 @@ const store = loadStore();
 store.recentProjects = Array.isArray(store.recentProjects) ? store.recentProjects : [];
 store.reasoningByModel = store.reasoningByModel && typeof store.reasoningByModel === "object" ? store.reasoningByModel : {}; // 推理级别按模型各记一份
 store.projectModelMode = store.projectModelMode && typeof store.projectModelMode === "object" ? store.projectModelMode : {}; // 自动模式按项目各记一份（防止在别的对话里开关串到正在跑的项目）
-store.settings = Object.assign({ permMode: "default", workMode: "coding", theme: "iceblue", model: "", customInstructions: "", persona: {}, confineWrites: true, contextBudget: 300000, maxLoops: 200, baseUrl: "", apiKey: "", contextWindow: 0, verifyLoop: true, computerUse: false, computerControl: false, sandboxCmd: true, perProjectMemory: false, autoPlan: true, apiPolishUi: false, reasoningEffort: "", tokenBudget: 0 }, store.settings);
+store.settings = Object.assign({ permMode: "default", workMode: "coding", theme: "iceblue", model: "", customInstructions: "", persona: {}, confineWrites: true, contextBudget: 300000, maxLoops: 200, baseUrl: "", apiKey: "", contextWindow: 0, verifyLoop: true, computerUse: false, computerControl: false, sandboxCmd: true, perProjectMemory: false, autoPlan: true, apiPolishUi: false, reasoningEffort: "", tokenBudget: 0, delegateMode: "proactive" }, store.settings);
 // 一次性迁移：把默认主题切到「冰蓝白」（老用户已存过 theme，故显式迁移一次；之后用户可自由改）。
 if (!store.settings.themeMigratedIceblue) { store.settings.theme = "iceblue"; store.settings.themeMigratedIceblue = true; saveStore(); }
 store.connProfiles = Array.isArray(store.connProfiles) ? store.connProfiles : []; // 保存的连接（本地/API 一键切换）
@@ -302,6 +302,14 @@ async function connectMcpFor(cwd, registry) {
       mcpStatus.push({ name, connected: false, tools: 0, type, error: String((err && err.message) || err) });
     }
   }
+  // 工具搜索（对标 Codex）：MCP 工具超过阈值 → 设为延迟（不进每轮声明，省上下文），注册 searchTools 供模型按需启用。
+  try {
+    const mcpNames = [...registry.names].filter((n) => n.startsWith("mcp__"));
+    if (mcpNames.length > 10) {
+      registry.setDeferred(mcpNames);
+      if (!registry.has("searchTools")) registry.register(c.registry.makeToolSearchTool(registry));
+    }
+  } catch (e2) { logErr("mcpDefer", e2); }
   win?.webContents.send("mcp-updated");
 }
 // MCP 提示词：列出（斜杠面板用）与取正文（插入输入框）。
@@ -688,10 +696,13 @@ async function buildSession(cwd) {
   if (store.settings.computerControl) { for (const t of computerControlToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } } // 模拟点击/键入（默认关，每次审批）
   for (const t of githubToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } // GitHub 只读三件套（无 Token 也可用）
   if (store.githubTokenEnc) { for (const t of githubWriteToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } } // GitHub 建仓/上传（连了 Token 才有）
-  const subAgents = agentDefs.map((d) => ({ name: d.name, description: d.description }));
+  // 委派分级（对标 Codex）：off=不给派活工具；explicit=仅用户明示才派；proactive=命中专家领域主动派（默认）。
+  const delegateMode = store.settings.delegateMode || "proactive";
+  if (delegateMode === "off") { try { registry.unregister("delegate"); registry.unregister("delegateMany"); } catch (e2) { logErr("main", e2); } }
+  const subAgents = delegateMode === "off" ? [] : agentDefs.map((d) => ({ name: d.name, description: d.description }));
   const hooks = await c.hooks.loadHooks(cwd); // 工具执行前后自动运行命令
   const perms = await c.permissions.loadPermissions(cwd); // 细粒度 allow/deny 规则
-  const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, goal: store.goals[cwd] || "", userSystemPrompt: composeUserPrompt(), subAgents, hooks, checkPermission: (t, a) => perms.check(t, a), maxLoops: store.settings.maxLoops || 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: ctxWin, verifyLoop: store.settings.verifyLoop !== false, mutatingTools: CONTROL_TOOLS, autoMemory: c.autoMemory.createAutoMemory(llm, true, () => memoryFileFor(cwd), strongLLMForMemory) });
+  const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, goal: store.goals[cwd] || "", userSystemPrompt: composeUserPrompt(), subAgents, delegatePolicy: delegateMode === "explicit" ? "explicit" : "proactive", hooks, checkPermission: (t, a) => perms.check(t, a), maxLoops: store.settings.maxLoops || 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: ctxWin, verifyLoop: store.settings.verifyLoop !== false, mutatingTools: CONTROL_TOOLS, autoMemory: c.autoMemory.createAutoMemory(llm, true, () => memoryFileFor(cwd), strongLLMForMemory) });
   agent.setConfirm(decideApproval);
   const planner = c.runtime.makePlanner(llm, cwd, pc, memory);
   currentSessionId = c.session.newSessionId();
@@ -858,6 +869,8 @@ ipcMain.handle("set-settings", async (_e, patch) => {
   Object.assign(store.settings, patch || {});
   if (store.settings.permMode) permMode = store.settings.permMode;
   saveStore();
+  // 委派分级影响会话装配（工具集/系统提示）：空闲时重建立即生效，运行中则下次会话生效。
+  if (patch && "delegateMode" in patch && !sessInUse(sess)) { try { sess = await buildSession(currentCwd); } catch (e2) { logErr("main", e2); } }
   // 自定义指令 / 个性化改动：热更新当前会话，无需重建、不丢历史。
   if (patch && (("customInstructions" in patch) || ("persona" in patch)) && sess && sess.agent) {
     sess.agent.setUserSystemPrompt(composeUserPrompt());
@@ -1589,10 +1602,12 @@ async function buildEphemeralSession(profileId, cwd) {
   for (const t of browserToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } }
   for (const t of githubToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } }
   if (store.githubTokenEnc) { for (const t of githubWriteToolDefs()) { try { registry.register(t); } catch (e2) { logErr("main", e2); } } }
-  const subAgents = agentDefs.map((d) => ({ name: d.name, description: d.description }));
+  const dm = store.settings.delegateMode || "proactive"; // 委派分级与主会话一致
+  if (dm === "off") { try { registry.unregister("delegate"); registry.unregister("delegateMany"); } catch (e2) { logErr("main", e2); } }
+  const subAgents = dm === "off" ? [] : agentDefs.map((d) => ({ name: d.name, description: d.description }));
   const perms = await c.permissions.loadPermissions(cwd);
   // loopGuard:false —— 卡死/打转/空转检测只用来逮「弱的本地模型」好让强模型接手；接手的强模型是最后一道防线，不再套这套限制（它「重复」多半是在正经迭代，且卡了没人接手），只留 maxLoops 兜底。
-  const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, userSystemPrompt: composeUserPrompt(), subAgents, checkPermission: (t, a) => perms.check(t, a), maxLoops: store.settings.maxLoops || 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: ctxWin, verifyLoop: true, mutatingTools: CONTROL_TOOLS, loopGuard: false });
+  const agent = new c.agent.Agent(llm, registry, { cwd, memory, projectConfig: pc, userSystemPrompt: composeUserPrompt(), subAgents, delegatePolicy: dm === "explicit" ? "explicit" : "proactive", checkPermission: (t, a) => perms.check(t, a), maxLoops: store.settings.maxLoops || 200, contextBudget: store.settings.contextBudget || 300000, contextWindow: ctxWin, verifyLoop: true, mutatingTools: CONTROL_TOOLS, loopGuard: false });
   agent.setConfirm(decideApproval);
   return { agent, ctx, config };
 }

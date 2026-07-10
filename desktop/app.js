@@ -1136,7 +1136,7 @@
     thread.appendChild(n); scrollDown();
   }
 
-  const TOOL_LABEL = { readFile: "读取", writeFile: "写入", editFile: "编辑", multiEdit: "批量编辑", applyPatch: "补丁", editNotebook: "笔记本", listFiles: "列目录", grep: "搜索", glob: "匹配文件", gitInfo: "Git", gitCommit: "提交", gitBranch: "分支", createPR: "提 PR", webSearch: "联网搜索", webFetch: "抓取网页", executeCommand: "执行", bgStart: "后台启动", bgOutput: "后台输出", bgStop: "后台停止", bgList: "后台列表", updatePlan: "计划", delegate: "子任务", delegateMany: "并行子任务", remember: "记忆", browserNavigate: "打开网页", browserReadText: "读网页", browserClick: "点击", browserFill: "填写", browserScreenshot: "网页截图" };
+  const TOOL_LABEL = { readFile: "读取", writeFile: "写入", editFile: "编辑", multiEdit: "批量编辑", applyPatch: "补丁", editNotebook: "笔记本", listFiles: "列目录", grep: "搜索", glob: "匹配文件", gitInfo: "Git", gitCommit: "提交", gitBranch: "分支", createPR: "提 PR", webSearch: "联网搜索", webFetch: "抓取网页", executeCommand: "执行", bgStart: "后台启动", bgOutput: "后台输出", bgStop: "后台停止", bgList: "后台列表", updatePlan: "计划", delegate: "子任务", delegateMany: "并行子任务", remember: "记忆", searchTools: "查找工具", browserNavigate: "打开网页", browserReadText: "读网页", browserClick: "点击", browserFill: "填写", browserScreenshot: "网页截图" };
   const _ico = {
     file: '<path d="M13 2v6h6M6 2h8l6 6v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z"/>',
     edit: '<path d="M4 20h4L18 10l-4-4L4 16z"/>',
@@ -1866,8 +1866,19 @@
         '<button class="sched-ic" data-edita="' + escapeHtml(d.name) + '" title="编辑"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 20h4L18 10l-4-4L4 16z"/></svg></button>' +
         (d.custom ? '<button class="sched-ic" data-dela="' + escapeHtml(d.name) + '" title="删除"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button>' : "") + "</div>").join("") :
         '<div class="row"><div class="rmain"><div class="rd">还没有子 Agent。建一个专职小助手（如“审查员”“实现者”），主 Agent 就能把相应的活分派给它。</div></div></div>';
+      const dm = state.settings.delegateMode || "proactive";
       body.innerHTML = '<h1 class="set-title">子 Agent</h1><p class="set-sub">给主 Agent 配几个专职小助手。它用 delegate 把独立子任务分派给它们，各自带独立上下文，互不干扰。自定义的存在 <code>~/.agent/agents/</code>。</p>' +
+        '<div class="rows" style="margin-bottom:14px"><div class="row"><div class="rmain"><div class="rt">委派积极度</div><div class="rd">主动=命中专家领域就派（质量优先）；仅明示=只有你点名才派（省 token）；关闭=完全不派活。</div></div><div class="sched-seg" id="dmSeg">' +
+          '<button data-v="proactive" class="' + (dm === "proactive" ? "on" : "") + '">主动</button>' +
+          '<button data-v="explicit" class="' + (dm === "explicit" ? "on" : "") + '">仅明示</button>' +
+          '<button data-v="off" class="' + (dm === "off" ? "on" : "") + '">关闭</button></div></div></div>' +
         '<div class="rows">' + rows + "</div><button class=\"mcp-addbtn\" id=\"agentAdd\">＋ 新建子 Agent</button>";
+      body.querySelectorAll("#dmSeg button").forEach((b) => b.addEventListener("click", async () => {
+        const v = b.dataset.v; state.settings.delegateMode = v;
+        await api.setSettings({ delegateMode: v });
+        toast(v === "off" ? "已关闭子 Agent 委派" : v === "explicit" ? "委派改为「仅明示」：只有你点名才派活" : "委派改为「主动」：命中专家领域会主动派");
+        renderAgentsPage(body);
+      }));
       body.querySelectorAll("[data-edita]").forEach((b) => b.addEventListener("click", () => { const d = defs.find((x) => x.name === b.dataset.edita); agentEditing = Object.assign({ isNew: false }, d); renderAgentsPage(body); }));
       body.querySelectorAll("[data-dela]").forEach((b) => b.addEventListener("click", async () => { await api.deleteAgent(b.dataset.dela); renderAgentsPage(body); }));
       el("#agentAdd", body).addEventListener("click", () => { agentEditing = { name: "", description: "", tools: "read", prompt: "", isNew: true }; renderAgentsPage(body); });

@@ -81,6 +81,8 @@ export interface AgentOptions {
   hooks?: ToolHooks;
   /** 可用的子 Agent 类型（名字+简介），注入系统提示词供 delegate 选用。 */
   subAgents?: Array<{ name: string; description: string }>;
+  /** 委派积极度："proactive"=命中专家领域主动派（默认）；"explicit"=仅用户明确要求时才派。 */
+  delegatePolicy?: "proactive" | "explicit";
   /** 可选的审计日志器，记录每次工具调用便于合规审查。 */
   auditLogger?: AuditLogger;
   /** 可选的自动记忆管理器，任务结束后自动提取关键上下文。 */
@@ -260,6 +262,11 @@ export class Agent {
       `当前日期时间：${nowStr}。涉及日期/年份/“最新”判断时以此为准，不要凭训练数据猜今天是哪天。`,
       `当前工作目录：${this.options.cwd}`,
       `可用工具：${this.registry.names.join(", ")}。`,
+      ...(this.registry.deferredList.length > 0
+        ? [
+            `另有 ${this.registry.deferredList.length} 个扩展工具（MCP）未加载：${this.registry.deferredList.map((d) => d.name).join(", ")}。当前列表没有你需要的能力时，先用 searchTools 按关键词启用，再调用。`,
+          ]
+        : []),
       "工具使用建议：查找文件用 glob、搜索内容用 grep、读文件用 readFile（带行号）；改动已有文件优先用 editFile 做精确替换，同一文件多处改用 multiEdit、跨多个文件的成套改动用 applyPatch（均原子生效），仅新建文件或整体重写时才用 writeFile；需要最新或外部信息用 webSearch 搜索、webFetch 抓取网页；用户明确表达偏好/习惯时用 remember 记下来；遇到多步骤任务先用 updatePlan 列出待办清单，每完成一步就更新状态；相对独立的大子任务（调研，或命中某专家领域的成套实现/审查）用 delegate 交给子 Agent 处理（省略 agent 用只读调研助手，给 agent 名则用对应专家）；查看 git 状态/改动/历史用 gitInfo，本地提交用 gitCommit（不会推送）；长驻进程（如 dev server）用 bgStart 后台启动，再用 bgOutput 看输出、bgStop 停止。",
       "工作原则：",
       "1. 先观察再动手：读文件、列目录、查 git 状态，确认现状后再修改。",
@@ -284,12 +291,19 @@ export class Agent {
         "",
         "# 可用的子 Agent（专职小助手，用 delegate 的 agent 参数按名字派活）：",
         ...this.options.subAgents.map((a) => `- ${a.name}：${a.description || "（无描述）"}`),
-        "何时应该派活（主动使用，别都自己扛）：",
-        "- 当一个子任务明显落在上面某个专家的领域（如前端/后端/数据库/审查/DevOps），优先 delegate 给对应专家，比自己硬做质量更高。",
-        "- 相对独立、能一句话讲清、且不需要你当前上下文来回配合的大块工作（调研、成套实现、专项审查），适合切出去派给子 Agent。",
-        "- 子 Agent 看不到当前对话，task 要写成自洽完整的一段：目标、涉及的文件/目录、验收标准都写清。它会返回结论，你据此继续。",
-        "- 不要为了派而派：几行内能顺手做完的小改动、以及必须紧贴当前上下文连续推进的工作，直接自己做。",
       );
+      if (this.options.delegatePolicy === "explicit") {
+        // 保守档：只有用户点名要派活才派，平时自己干（控派活成本/延迟）。
+        lines.push("委派规则：仅当用户明确要求「派给子 Agent / 让某专家做」时才用 delegate；其余情况一律自己完成，不要主动派活。");
+      } else {
+        lines.push(
+          "何时应该派活（主动使用，别都自己扛）：",
+          "- 当一个子任务明显落在上面某个专家的领域（如前端/后端/数据库/审查/DevOps），优先 delegate 给对应专家，比自己硬做质量更高。",
+          "- 相对独立、能一句话讲清、且不需要你当前上下文来回配合的大块工作（调研、成套实现、专项审查），适合切出去派给子 Agent。",
+          "- 子 Agent 看不到当前对话，task 要写成自洽完整的一段：目标、涉及的文件/目录、验收标准都写清。它会返回结论，你据此继续。",
+          "- 不要为了派而派：几行内能顺手做完的小改动、以及必须紧贴当前上下文连续推进的工作，直接自己做。",
+        );
+      }
     }
     if (this.userSystemPrompt) {
       lines.push("", "附加要求（用户自定义，请优先遵循）：", this.userSystemPrompt);
