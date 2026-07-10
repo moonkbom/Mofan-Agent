@@ -1954,6 +1954,8 @@
         // 主力模型（worker = 当前活跃连接）：明确告诉用户是谁在写代码，并在不是本地时提醒
         '<div class="row"><div class="rmain"><div class="rt">主力模型（写代码）· ' + escapeHtml(curModel || "未知") + '</div><div class="rd">' + (curIsLocal ? "当前是本地模型，扛量省 token —— 正确姿势 👍" : "⚠ 当前主力是 API 模型（不省 token）。想省 token 应把主力切回本地：上面点「本地 oMLX」预设 → 保存并测试。") + '</div></div></div>' +
         '<div class="row"><div class="rmain"><div class="rt">关键把关模型（定蓝图·审查·接手·精修都用它）</div><div class="rd">整个自动模式里，所有「动脑子」的环节都用这个 API 连接——它越强，成品下限越高。<b>追求质量就设成你最强的模型（如 Claude）</b>；想省钱用 DeepSeek reasoner 档也行，别用 flash。本地模型只负责扛量写代码。</div></div><select class="mm-select" id="mmReviewer">' + opts + '</select></div>' +
+        // 视觉走查模型单独指定：看图是硬需求（把关模型如 DeepSeek 不会看图时，视觉走查专用 MiMo 等全模态模型）
+        '<div class="row"><div class="rmain"><div class="rt">视觉走查模型（看截图评审 UI 质感）</div><div class="rd">全自动开发的「视觉走查」环节把页面截图发给它挑质感问题——<b>必须选能看图的模型（如 MiMo 全模态）</b>。留空则用上面的把关模型（它不会看图时走查会自动跳过）。这样把关归 DeepSeek 动脑、看图归 MiMo，各干各的。</div></div><select class="mm-select" id="mmVision"><option value="">— 留空 = 用把关模型 —</option>' + profs.map((p) => '<option value="' + p.id + '"' + (p.id === mm.visionProfile ? " selected" : "") + '>' + escapeHtml(p.name) + (p.model ? "（" + escapeHtml(p.model.replace(/^.*\//, "")) + "）" : "") + '</option>').join("") + '</select></div>' +
         '<div class="row"><div class="rmain"><div class="rt">测试审查模型连接</div><div class="rd" id="mmTestOut" style="white-space:pre-line">点右边按钮，当场发个真实请求，看 API 到底接没接上、失败原因是什么。</div></div><button class="pill-mini" id="mmTest">测试连接</button></div>' +
         '<div class="row"><div class="rmain"><div class="rt">API 先定项目蓝图（本地照做）</div><div class="rd">每个项目开头，让 API 模型定一份「架构 + 设计系统（配色/间距/组件/精致细节）」蓝图并存盘，本地全程严格遵循——决定成品是「能跑」还是「高级」。<b>每项目只定一次</b>，几乎不费额度、也不易触发限流。</div></div><div class="toggle ' + (mm.autoPlan !== false ? "on" : "") + '" id="mmPlan"></div></div>' +
         '<div class="row"><div class="rmain"><div class="rt">门面 UI 由 API 亲自精修 <span style="color:var(--amber)">· 费 token</span></div><div class="rd">改了界面后，让强模型按蓝图把 UI 提升到「高级、精致」水准（登录页/首页等门面页最值）。这一步花点 API 额度，但直接决定观感档次——追求成品质量建议开。</div></div><div class="toggle ' + (mm.apiPolishUi ? "on" : "") + '" id="mmPolish"></div></div>' +
@@ -1965,6 +1967,7 @@
       : "");
     box.querySelectorAll("#mmSeg button").forEach((b) => b.addEventListener("click", async () => { await api.setModelMode({ mode: b.dataset.m }); state.modelMode = b.dataset.m; state.settings.modelMode = b.dataset.m; renderModelMode(box, profs); paintComposerMeta(); }));
     const rev = el("#mmReviewer", box); if (rev) rev.addEventListener("change", () => api.setModelMode({ reviewerProfile: rev.value }));
+    const vis = el("#mmVision", box); if (vis) vis.addEventListener("change", async () => { await api.setModelMode({ visionProfile: vis.value }); toast(vis.value ? "视觉走查将用「" + (vis.options[vis.selectedIndex].text || "").split("（")[0] + "」看图" : "视觉走查回退用把关模型"); });
     const mq = el("#mmQuality", box);
     if (mq) mq.addEventListener("click", async () => {
       const turnOn = !mq.classList.contains("on"); // 一键把「蓝图/精修/接手」三个强模型把关同时开或关

@@ -54,7 +54,7 @@ const store = loadStore();
 store.recentProjects = Array.isArray(store.recentProjects) ? store.recentProjects : [];
 store.reasoningByModel = store.reasoningByModel && typeof store.reasoningByModel === "object" ? store.reasoningByModel : {}; // 推理级别按模型各记一份
 store.projectModelMode = store.projectModelMode && typeof store.projectModelMode === "object" ? store.projectModelMode : {}; // 自动模式按项目各记一份（防止在别的对话里开关串到正在跑的项目）
-store.settings = Object.assign({ permMode: "default", workMode: "coding", theme: "iceblue", model: "", customInstructions: "", persona: {}, confineWrites: true, contextBudget: 300000, maxLoops: 200, baseUrl: "", apiKey: "", contextWindow: 0, verifyLoop: true, computerUse: false, computerControl: false, sandboxCmd: true, perProjectMemory: false, autoPlan: true, apiPolishUi: false, reasoningEffort: "", tokenBudget: 0, delegateMode: "proactive" }, store.settings);
+store.settings = Object.assign({ permMode: "default", workMode: "coding", theme: "iceblue", model: "", customInstructions: "", persona: {}, confineWrites: true, contextBudget: 300000, maxLoops: 200, baseUrl: "", apiKey: "", contextWindow: 0, verifyLoop: true, computerUse: false, computerControl: false, sandboxCmd: true, perProjectMemory: false, autoPlan: true, apiPolishUi: false, reasoningEffort: "", tokenBudget: 0, delegateMode: "proactive", visionProfile: "" }, store.settings);
 // 一次性迁移：把默认主题切到「冰蓝白」（老用户已存过 theme，故显式迁移一次；之后用户可自由改）。
 if (!store.settings.themeMigratedIceblue) { store.settings.theme = "iceblue"; store.settings.themeMigratedIceblue = true; saveStore(); }
 store.connProfiles = Array.isArray(store.connProfiles) ? store.connProfiles : []; // 保存的连接（本地/API 一键切换）
@@ -1733,11 +1733,13 @@ const VISUAL_REVIEW_SYSTEM = [
 ipcMain.handle("ad-visual-review", async (_e, dir) => {
   try {
     const cwd = dir && fs.existsSync(String(dir)) ? String(dir) : currentCwd; // 走查 autodev 自己的项目目录（可能在后台跑）
-    if (!store.settings.reviewerProfile) return { ok: false, skipped: true, reason: "没配审查模型" };
+    // 看图专项优先用「视觉走查模型」（如 MiMo 全模态）；没单独配则回退把关模型——把关可以是 DeepSeek 管动脑，看图归看图。
+    const visionId = store.settings.visionProfile || store.settings.reviewerProfile;
+    if (!visionId) return { ok: false, skipped: true, reason: "没配视觉走查/审查模型" };
     const shots = await captureProjectShots(cwd);
     if (!shots) return { ok: false, skipped: true, reason: "项目根目录没有 index.html（非静态网页项目），视觉走查跳过" };
-    const r = await buildProfileLLM(store.settings.reviewerProfile);
-    if (!r) return { ok: false, skipped: true, reason: "审查模型连接不可用" };
+    const r = await buildProfileLLM(visionId);
+    if (!r) return { ok: false, skipped: true, reason: "视觉走查模型连接不可用" };
     const parts = [{ text: "项目《" + (path.basename(cwd) || "当前项目") + "》的界面截图，请按标准评审：" }];
     for (const s of shots) { parts.push({ text: "【" + s.label + "】" }); parts.push({ inlineData: { mimeType: "image/png", data: s.data } }); }
     let resp;
@@ -1795,12 +1797,14 @@ ipcMain.handle("get-model-mode", () => {
     profiles: profilesForUi(),
     reasoningEffort: (store.reasoningByModel && store.reasoningByModel[curModel]) || "", // 当前模型自己的推理级别
     reasoningModel: curModel,
+    visionProfile: store.settings.visionProfile || "", // 视觉走查专用模型（看截图评审 UI）；空=回退用把关模型
   };
 });
 ipcMain.handle("set-model-mode", (_e, patch) => {
   // 自动模式只写「当前项目」的格子（不再写全局），别的项目（含正在跑自动开发的）不受影响。
   if (patch && "mode" in patch) { store.projectModelMode = store.projectModelMode || {}; store.projectModelMode[currentCwd] = patch.mode === "auto" ? "auto" : "single"; }
   if (patch && "reviewerProfile" in patch) store.settings.reviewerProfile = String(patch.reviewerProfile || "");
+  if (patch && "visionProfile" in patch) store.settings.visionProfile = String(patch.visionProfile || "");
   if (patch && "reviewCycles" in patch) { const n = parseInt(patch.reviewCycles, 10); store.settings.reviewCycles = Number.isFinite(n) && n > 0 ? Math.min(5, n) : 2; }
   if (patch && "autoEscalate" in patch) store.settings.autoEscalate = !!patch.autoEscalate;
   if (patch && "autoPlan" in patch) store.settings.autoPlan = !!patch.autoPlan;
